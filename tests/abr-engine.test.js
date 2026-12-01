@@ -13,18 +13,28 @@ const tracks = [
     { id: 2, type: 'video', bitrate: 400_000, width: 712, height: 400 },
     { id: 1, type: 'video', bitrate: 800_000, width: 960, height: 540 },
     { id: 0, type: 'video', bitrate: 1_600_000, width: 1600, height: 900 },
+    { id: 9, type: 'audio', bitrate: 64_000 },
 ];
 const healthy = {
     hasVideoSample: true,
     isVideoActive: true,
     videoKbps: 500,
     audioKbps: 64,
+    audioLossPct: 0,
     incomingKbps: 0,
     sourceFps: 30,
     fps: 30,
     rttMs: 50,
     candidatePairId: 'candidate-a',
     lossPct: 0,
+};
+const audioOnly = {
+    hasVideoSample: false,
+    isVideoActive: false,
+    audioKbps: 64,
+    audioLossPct: 0,
+    incomingKbps: 0,
+    rttMs: 50,
 };
 
 function fixture(activeId = 1, trackList = tracks) {
@@ -220,4 +230,71 @@ test('a higher RTT on a replacement ICE pair gets a fresh baseline', () => {
     abr.advance(5_000);
     abr.tick();
     abr.hold(4, { candidatePairId: 'candidate-b', rttMs: 250, lossPct: 2 });
+});
+
+function parkOnAudio() {
+    const abr = fixture(2);
+    abr.advance(5_000);
+    abr.tick();
+    abr.hold(2, { lossPct: 6 });
+    const decision = abr.tick({ lossPct: 6 });
+    assert.equal(decision.reason, 'audio_only');
+    assert.equal(decision.targetTrackId, 9);
+    abr.engine.notifyLayerSwitched(9);
+    return abr;
+}
+
+test('even the lowest video layer parks on audio under sustained severe loss', () => {
+    const abr = parkOnAudio();
+    assert.equal(abr.engine.currentTrackId, 9);
+    assert.equal(abr.engine.audioOnlyAuto, true);
+});
+
+test('audio-only recovers to the lowest video layer after sustained healthy audio', () => {
+    const abr = parkOnAudio();
+    abr.hold(4, audioOnly);
+    abr.hold(1, audioOnly); // starts the healthy-audio timer
+    abr.hold(14, audioOnly);
+    const decision = abr.tick(audioOnly);
+    assert.equal(decision.reason, 'audio_recover');
+    assert.equal(decision.targetTrackId, 2);
+    assert.equal(abr.engine.audioOnlyAuto, false);
+    assert.equal(abr.engine.upgradeTrial.from, 9);
+});
+
+test('a user-paused video is not auto-resumed by audio-only recovery', () => {
+    const abr = parkOnAudio();
+    abr.engine.audioOnlyAuto = false;
+    abr.hold(4, audioOnly);
+    abr.hold(30, audioOnly);
+    assert.equal(abr.engine.currentTrackId, 9);
+    assert.equal(abr.engine.pendingTrackId, null);
+});
+
+test('audio-only recovery waits while the capacity estimate cannot fit the lowest layer', () => {
+    const abr = parkOnAudio();
+    abr.hold(4, audioOnly);
+    abr.hold(1, audioOnly);
+    abr.hold(30, { ...audioOnly, incomingKbps: 300 });
+    assert.equal(abr.engine.pendingTrackId, null);
+    assert.equal(abr.engine.audioOnlyAuto, true);
+});
+
+test('a failed audio-only recovery rolls back to audio and backs off', () => {
+    const abr = parkOnAudio();
+    abr.hold(4, audioOnly);
+    abr.hold(1, audioOnly);
+    abr.hold(14, audioOnly);
+    assert.equal(abr.tick(audioOnly).targetTrackId, 2);
+    abr.engine.notifyLayerSwitched(2);
+    const stalled = { fps: 0, sourceFps: 0 };
+    abr.hold(6, stalled);
+    const rollback = abr.tick(stalled);
+    assert.equal(rollback.reason, 'upgrade_rollback');
+    assert.equal(rollback.targetTrackId, 9);
+    abr.engine.notifyLayerSwitched(9);
+    assert.equal(abr.engine.currentTrackId, 9);
+    assert.equal(abr.engine.audioOnlyAuto, true);
+    assert.ok(abr.engine.upgradeBackoffUntil > 0);
+    abr.assertNoFetch();
 });

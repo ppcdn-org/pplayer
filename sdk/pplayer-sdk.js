@@ -1340,7 +1340,14 @@ function switchMediaTrack(trackId, reason) {
         // paused, while the last frame is still available.
         captureAudioOnlyCover();
         if (abrEngine.videoTrackIds.includes(abrEngine.currentTrackId)) lastVideoTrackId = abrEngine.currentTrackId;
+        // Only an ABR-chosen audio-only tier may be auto-resumed; a manual
+        // audio pick or a user-paused video must stay where the user put it.
+        abrEngine.audioOnlyAuto = (reason === ABR_REASON_AUTO_BANDWIDTH);
         controlClient.setMediaState({ video: 'paused', audio: 'resumed' });
+        // Reflect the pause locally too: a TRACKS_INFO arriving before the
+        // server's MEDIA_STATE echo must not snap currentTrackId back to video
+        // and strand ABR outside the audio-only tier.
+        videoPaused = true;
         abrEngine.notifyLayerSwitched(trackId);
         previousTrackType = 'audio';
         return;
@@ -1348,11 +1355,13 @@ function switchMediaTrack(trackId, reason) {
     // Leaving audio-only for a video layer: the snapshot is no longer the
     // picture the player should show.
     hideAudioOnlyCover();
+    const wasAudioOnly = abrEngine.currentTrackId === abrEngine.audioTrackId;
+    abrEngine.audioOnlyAuto = false;
     if (trackId === abrEngine.currentTrackId && !videoPaused) {
         console.log(`[Main] Ignore redundant layer switch: ${trackId} (${reason})`);
         return;
     }
-    if (videoPaused) {
+    if (videoPaused || wasAudioOnly) {
         // Audio-only pauses video but keeps the selector on the last video
         // layer. Resume media first; select only when the target differs.
         //
@@ -1365,6 +1374,7 @@ function switchMediaTrack(trackId, reason) {
         lastVideoTrackId = trackId;
         controlClient.setMediaState({ video: 'resumed' });
         videoPaused = false;
+        if (wasAudioOnly) resumeVideoFromAudioOnly();
         if (resumingSameLayer) {
             abrEngine.notifyLayerSwitched(trackId);
             previousTrackType = 'video';
@@ -3247,6 +3257,7 @@ async function updateStats() {
         // Per-tick video loss rate for ABR, not the cumulative session total:
         // a transient spike must decay instead of keeping ABR downgraded.
         let videoLossPct = 0;
+        let audioLossPct = 0;
         let abrFps = null;
         const sameVideoReport = videoStats && lastStats.videoReportId === videoStats.id &&
             lastStats.videoPC === pc;
@@ -3333,6 +3344,11 @@ async function updateStats() {
             if (aLoss > 0) { audioLoss = aLoss; currentPacketLoss += aLoss; }
             if (aRecv > 0) lossTotals.audioRecv += aRecv;
             lossTotals.audioLost += audioLoss;
+            // Per-tick audio loss for audio-only ABR recovery, same decay rule
+            // as videoLossPct: a past spike must not keep recovery blocked.
+            if (aRecv + audioLoss >= 20) {
+                audioLossPct = (audioLoss / (aRecv + audioLoss)) * 100;
+            }
             lastStats.audioBytes = audioStats.bytesReceived;
             lastStats.audioPacketsLost = audioStats.packetsLost || 0;
             lastStats.audioPacketsReceived = audioStats.packetsReceived || 0;
@@ -3412,6 +3428,7 @@ async function updateStats() {
                 fps: abrFps,
                 sourceFps,
                 lossPct: videoLossPct,
+                audioLossPct,
                 hasVideoSample,
                 rttMs: rttMs ?? 0,
                 candidatePairId: networkStats?.id ?? null,
@@ -3419,8 +3436,14 @@ async function updateStats() {
             });
             if (abrDecision && abrDecision.targetTrackId !== undefined &&
                 abrDecision.targetTrackId !== null &&
-                abrEngine.isAutoMode && !videoPaused) {
-                switchMediaTrack(abrDecision.targetTrackId, ABR_REASON_AUTO_BANDWIDTH);
+                abrEngine.isAutoMode) {
+                // Allow the ABR-chosen audio-only tier while video is being
+                // paused, and the recovery decision while parked there.
+                const targetAudio = abrDecision.targetTrackId === abrEngine.audioTrackId;
+                const onAudioOnly = abrEngine.currentTrackId === abrEngine.audioTrackId;
+                if (!videoPaused || targetAudio || onAudioOnly) {
+                    switchMediaTrack(abrDecision.targetTrackId, ABR_REASON_AUTO_BANDWIDTH);
+                }
             }
         }
 
@@ -3602,6 +3625,7 @@ function updateMediaState(state) {
         if (!abrEngine.isAutoMode) layerSelect.value = abrEngine.audioTrackId;
     } else if (abrEngine.currentTrackId === abrEngine.audioTrackId && lastVideoTrackId !== null) {
         abrEngine.currentTrackId = lastVideoTrackId;
+        abrEngine.audioOnlyAuto = false;
         console.log(`[ABR] Media resumed; current layer -> ${lastVideoTrackId}`);
     }
     const audioOnly = abrEngine.currentTrackId === abrEngine.audioTrackId;
@@ -5040,6 +5064,9 @@ const ABR_CFG = {
     UPGRADE_BACKOFF_MS: 90000,
     UPGRADE_BACKOFF_MAX_MS: 8 * 60 * 1000,
 
+    // Audio-only is the tier below the lowest video layer. Once there,
+    // require this much continuously healthy audio before trying video again.
+    AUDIO_ONLY_RECOVERY_MS: 15000,
 };
 
 function abrNow() {
@@ -5065,6 +5092,11 @@ class ABREngine {
         this.audioTrackId = null;
         this.videoTrackIds = [];
         this.trackRegistry = {};
+        // True only when the ABR engine itself parked on the audio track.
+        // A user-paused video also sets currentTrackId to audioTrackId (see
+        // updateMediaState), but must not be auto-resumed by ABR.
+        this.audioOnlyAuto = false;
+        this.audioHealthySince = null;
 
         this.reset();
     }
@@ -5082,6 +5114,8 @@ class ABREngine {
         this.upgradeBackoffUntil = 0;
         this.upgradeBackoffMs = ABR_CFG.UPGRADE_BACKOFF_MS;
         this.stableSince = null;
+        this.audioOnlyAuto = false;
+        this.audioHealthySince = null;
         this.lastDecision = 'idle';
         this.lastReason = '';
         this.resetCounters();
@@ -5210,6 +5244,7 @@ class ABREngine {
         this.layerSettledAt = now;
         this.arrivalFps = 0;
         this.stableSince = null;
+        this.audioHealthySince = null;
         this.resetCounters();
     }
 
@@ -5297,6 +5332,7 @@ class ABREngine {
         }
         const fromIndex = this.ladderIndex(this.currentTrackId);
         const targetIndex = this.ladderIndex(target);
+        this.audioOnlyAuto = this.audioTrackId !== null && target === this.audioTrackId;
         this.pendingTrackId = target;
         this.pendingSince = now;
         this.stableSince = null;
@@ -5311,6 +5347,48 @@ class ABREngine {
         this.upgradeTrial = null;
         this.upgradeBackoffUntil = now + this.upgradeBackoffMs;
         this.upgradeBackoffMs = Math.min(this.upgradeBackoffMs * 2, ABR_CFG.UPGRADE_BACKOFF_MAX_MS);
+    }
+
+    // While parked on the audio track, judge recovery from the audio stream:
+    // if Opus is flowing cleanly and RTT is stable (and the receiver's own
+    // capacity estimate, when present, can cover the lowest video layer),
+    // try that layer as a normal upgrade trial. Failing it rolls back to
+    // audio and arms the usual upgrade backoff.
+    evaluateAudioOnlyRecovery(s, now) {
+        if (!this.audioOnlyAuto) {
+            this.audioHealthySince = null;
+            return null;
+        }
+        if (now < this.upgradeBackoffUntil) {
+            this.audioHealthySince = null;
+            this.lastDecision = 'audio_backoff';
+            return null;
+        }
+        const audioKbps = Math.max(0, Number(s.audioKbps) || 0);
+        const audioLossPct = Number.isFinite(s.audioLossPct) ? s.audioLossPct : 0;
+        const rttStable = this.rttStable(s.rttMs);
+        this.observeRTT(s.rttMs);
+        const lowest = this.videoTrackIds[0];
+        if (lowest === undefined || audioKbps <= 0 ||
+            audioLossPct > ABR_CFG.LOSS_UPGRADE_PCT || !rttStable) {
+            this.audioHealthySince = null;
+            return null;
+        }
+        const videoCost = this.trackKbps(lowest);
+        const requiredKbps = (videoCost + audioKbps) * ABR_CFG.UPGRADE_HEADROOM;
+        const knownCapacity = Number.isFinite(s.incomingKbps) && s.incomingKbps > 0;
+        if (knownCapacity && s.incomingKbps < requiredKbps) {
+            this.audioHealthySince = null;
+            return null;
+        }
+        this.audioHealthySince ??= now;
+        if (now - this.audioHealthySince < ABR_CFG.AUDIO_ONLY_RECOVERY_MS) {
+            this.lastDecision = 'audio_recovery_wait';
+            return null;
+        }
+        this.audioHealthySince = null;
+        this.upgradeTrial = { from: this.audioTrackId, target: lowest, confirmedAt: null };
+        return this.issueSwitch(lowest, 'audio_recover', now);
     }
 
     // updateStats calls this once per second.
@@ -5328,10 +5406,20 @@ class ABREngine {
 
         this.lastDecision = 'hold';
         this.lastReason = '';
-        const activeIndex = this.ladderIndex(this.currentTrackId);
-        if (!this.isAutoMode || !s.isVideoActive || this.videoTrackIds.length < 2 || activeIndex < 0) {
+        if (!this.isAutoMode) {
             this.upgradeTrial = null;
             this.stableSince = null;
+            this.audioHealthySince = null;
+            this.resetCounters();
+            return null;
+        }
+        const activeIndex = this.ladderIndex(this.currentTrackId);
+        const onAudioOnly = this.audioTrackId !== null && this.currentTrackId === this.audioTrackId;
+        if (this.videoTrackIds.length === 0 ||
+            (!onAudioOnly && (!s.isVideoActive || activeIndex < 0))) {
+            this.upgradeTrial = null;
+            this.stableSince = null;
+            this.audioHealthySince = null;
             this.resetCounters();
             return null;
         }
@@ -5342,6 +5430,13 @@ class ABREngine {
             this.resetCounters();
         }
         if (now - this.layerSettledAt < ABR_CFG.LAYER_SETTLE_MS) return null;
+
+        // Audio-only is the tier below the lowest video layer. Only recover
+        // when ABR itself parked there; a user-paused video also looks like
+        // currentTrackId === audioTrackId and must stay paused.
+        if (onAudioOnly) {
+            return this.evaluateAudioOnlyRecovery(s, now);
+        }
 
         let downgradeReason = 'congestion';
         if (s.hasVideoSample) {
@@ -5400,9 +5495,22 @@ class ABREngine {
             // Give each trial its own observation period before another step.
             return null;
         }
-        if (mediaBad && activeIndex > 0) {
-            this.backOffUpgrade(now);
-            return this.issueSwitch(this.stepDownTarget(activeIndex), downgradeReason, now);
+        if (mediaBad) {
+            if (activeIndex > 0) {
+                this.backOffUpgrade(now);
+                return this.issueSwitch(this.stepDownTarget(activeIndex), downgradeReason, now);
+            }
+            // Even the lowest video layer is unhealthy: park on audio. The
+            // existing upgrade backoff was meant for video trials, so clear
+            // it here; if the eventual audio -> video trial fails, that path
+            // arms a fresh backoff itself.
+            if (this.audioTrackId !== null) {
+                this.audioHealthySince = null;
+                // The backoff was for video upgrades; do not let it keep us
+                // on audio after the audio stream itself has recovered.
+                this.upgradeBackoffUntil = 0;
+                return this.issueSwitch(this.audioTrackId, 'audio_only', now);
+            }
         }
 
         const target = this.videoTrackIds[activeIndex + 1];
