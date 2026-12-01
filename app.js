@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=20261201-abr4';
+import PPPlayer from './sdk/pplayer-sdk.js?v=20261201-abr5';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -82,6 +82,7 @@ function fillQuality(tracks, activeId, opts = {}) {
     const allowAuto = opts.auto !== false;
     const videos = tracks.filter((track) => track.type === 'video').slice()
         .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    const audios = tracks.filter((track) => track.type === 'audio');
     ui.quality.innerHTML = '';
     if (allowAuto) {
         const autoOption = document.createElement('option');
@@ -95,9 +96,15 @@ function fillQuality(tracks, activeId, opts = {}) {
         option.textContent = track.label || `${track.width || '?'}x${track.height || '?'}`;
         ui.quality.appendChild(option);
     }
-    ui.quality.disabled = videos.length === 0 || !playing;
+    for (const track of audios) {
+        const option = document.createElement('option');
+        option.value = String(track.id);
+        option.textContent = 'Audio only';
+        ui.quality.appendChild(option);
+    }
+    ui.quality.disabled = (videos.length === 0 && audios.length === 0) || !playing;
     const desired = activeId !== undefined && activeId !== null ? String(activeId)
-        : (allowAuto ? 'auto' : (videos.length ? String(videos[0].id) : ''));
+        : (allowAuto ? 'auto' : (videos.length ? String(videos[0].id) : (audios.length ? String(audios[0].id) : '')));
     if ([...ui.quality.options].some((option) => option.value === desired)) {
         ui.quality.value = desired;
     }

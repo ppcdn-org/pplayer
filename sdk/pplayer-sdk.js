@@ -926,6 +926,9 @@ function lossRatePct(lost, received) {
 let previousTrackType = null; // Track if we were in audio-only mode
 let firstFrameDecoded = false; // Set when fps>0 is first seen; only then does the stall watchdog start monitoring
 let lastVideoTrackId = null;
+// Snapshot overlay shown while playing the audio-only track, so the paused
+// video area keeps the last rendered frame instead of going black.
+let audioOnlyCover = null;
 // Set when SELECT_LAYER is issued; the next video resize reports how long the
 // actual media switch took, which is the part users perceive as "slow".
 let lastLayerSwitchAt = 0;
@@ -1333,12 +1336,18 @@ const abrEngine = new ABREngine();
 function switchMediaTrack(trackId, reason) {
     if (!controlClient) return;
     if (trackId === abrEngine.audioTrackId) {
+        // Capture before the server pauses the video track and the element is
+        // paused, while the last frame is still available.
+        captureAudioOnlyCover();
         if (abrEngine.videoTrackIds.includes(abrEngine.currentTrackId)) lastVideoTrackId = abrEngine.currentTrackId;
         controlClient.setMediaState({ video: 'paused', audio: 'resumed' });
         abrEngine.notifyLayerSwitched(trackId);
         previousTrackType = 'audio';
         return;
     }
+    // Leaving audio-only for a video layer: the snapshot is no longer the
+    // picture the player should show.
+    hideAudioOnlyCover();
     if (trackId === abrEngine.currentTrackId && !videoPaused) {
         console.log(`[Main] Ignore redundant layer switch: ${trackId} (${reason})`);
         return;
@@ -2957,7 +2966,57 @@ function handleVideoResume() {
     }, 500);
 }
 
+// Audio-only mode keeps the Opus track and pauses video. Capture the current
+// frame into an overlay before the video element is paused/reset so the player
+// area shows the last picture while audio continues.
+function ensureAudioOnlyCover() {
+    if (audioOnlyCover && audioOnlyCover.isConnected) return audioOnlyCover;
+    const parent = video && video.parentNode;
+    if (!parent) return null;
+    const cover = document.createElement('img');
+    cover.className = 'pplayer-sdk-audio-cover';
+    cover.alt = '';
+    cover.style.cssText = [
+        'position:absolute', 'inset:0', 'width:100%', 'height:100%',
+        'object-fit:contain', 'background:#000', 'display:none',
+        'pointer-events:none', 'z-index:1',
+    ].join(';');
+    parent.appendChild(cover);
+    audioOnlyCover = cover;
+    return cover;
+}
+
+function captureAudioOnlyCover() {
+    const cover = ensureAudioOnlyCover();
+    if (!cover) return;
+    if (video && video.videoWidth > 0 && video.videoHeight > 0) {
+        try {
+            const canvas = document.createElement('canvas');
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+            cover.src = canvas.toDataURL('image/jpeg', 0.85);
+        } catch (e) {
+            console.warn('[AudioOnly] snapshot capture failed:', e && e.message ? e.message : e);
+        }
+    }
+    cover.style.display = 'block';
+    console.log('[AudioOnly] cover shown');
+}
+
+function hideAudioOnlyCover() {
+    if (audioOnlyCover) audioOnlyCover.style.display = 'none';
+}
+
+function clearAudioOnlyCover() {
+    if (audioOnlyCover) {
+        audioOnlyCover.remove();
+        audioOnlyCover = null;
+    }
+}
+
 function pauseVideoForAudioOnly() {
+    captureAudioOnlyCover();
     if (video && !video.paused) {
         console.log('[Main] Pausing video for audio-only mode');
         video.pause();
@@ -2965,6 +3024,7 @@ function pauseVideoForAudioOnly() {
 }
 
 function resumeVideoFromAudioOnly() {
+    hideAudioOnlyCover();
     if (video && video.paused && video.srcObject) {
         console.log('[Main] Resuming video from audio-only mode');
         video.play().catch(err => console.warn('[Main] Video resume failed:', err));
@@ -3116,6 +3176,7 @@ function stopStream() {
         statsInterval = null;
     }
     video.srcObject = null;
+    clearAudioOnlyCover();
     catchUpController.reset();
     stallWatchdog.reset();
     lagTracker.reset();
@@ -3544,6 +3605,11 @@ function updateMediaState(state) {
         console.log(`[ABR] Media resumed; current layer -> ${lastVideoTrackId}`);
     }
     const audioOnly = abrEngine.currentTrackId === abrEngine.audioTrackId;
+    if (audioOnly) {
+        captureAudioOnlyCover();
+    } else {
+        hideAudioOnlyCover();
+    }
     layerSelect.disabled = videoPaused && !audioOnly;
 }
 
@@ -3591,6 +3657,7 @@ function closeWarmSession() {
         try { w.activePlaybackPath.stop('warm_expired'); } catch { /* best-effort */ }
     }
     if (video.srcObject === w.stream) video.srcObject = null;
+    clearAudioOnlyCover();
     return true;
 }
 
@@ -3729,6 +3796,12 @@ function tryReuseWarmSession(opts) {
         if (err && err.name === 'AbortError') return;
         console.warn('[Warm] play() after reattach failed:', err);
     });
+    if (abrEngine.currentTrackId === abrEngine.audioTrackId) {
+        if (audioOnlyCover) audioOnlyCover.style.display = 'block';
+        else captureAudioOnlyCover();
+    } else {
+        hideAudioOnlyCover();
+    }
     lastStats.timestamp = Date.now();
     statsInterval = setInterval(updateStats, 1000);
     armFirstVideoFrameCallback(generation);
