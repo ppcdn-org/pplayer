@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=20261126-21';
+import PPPlayer from './sdk/pplayer-sdk.js?v=20261126-22';
 
 const $ = (id) => document.getElementById(id);
 const ui = {

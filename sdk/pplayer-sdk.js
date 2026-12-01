@@ -472,10 +472,11 @@ function prefillStreamInput() {
 }
 
 const DEFAULT_NAT_PROBE_GRACE_MS = 800;
-// pplayer is UDP-only: ICE over TCP is never used for playback. The old
-// RTT-driven TCP fallback constants below are kept only for compatibility;
-// candidates are filtered to UDP in ppplayer.mjs and playback-paths.mjs.
-const DEFAULT_TCP_FALLBACK_RTT_MS = 120;
+// UDP is preferred. Only when the initial UDP pair's measured RTT exceeds
+// this does the connect-time check retry the same session over the edge's TCP
+// listener (see openControlClientWhenConnected). 300ms is deliberately high:
+// normal UDP paths must never trigger it.
+const DEFAULT_TCP_FALLBACK_RTT_MS = 300;
 const P2P_UNAVAILABLE_TTL_MS = 30000;
 const TOKEN_CACHE_MARGIN_MS = 30000;
 const viewerTokenCache = new Map();
@@ -2140,11 +2141,24 @@ function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) 
     const open = () => {
         if (generation !== readerGeneration || reader !== activePlaybackPath) return;
         startupMark('pc-connected');
-        // UDP-only: log the selected pair for diagnostics, but never replace
-        // the session with a TCP-only re-negotiation. If UDP cannot connect,
-        // the reader fails instead of silently falling back to ICE over TCP.
-        logSelectedCandidatePair(pc).then(() => {
+        // UDP is preferred. Only if the initial UDP pair's measured RTT is
+        // very high (the edge's TCP listener was ~10x lower on a real Fast-4G
+        // path) do we retry this same session over TCP. This happens before
+        // any media is revealed, so it does not produce a second video open.
+        logSelectedCandidatePair(pc).then((selected) => {
             if (generation !== readerGeneration || reader !== activePlaybackPath) return;
+            const rttMs = selected ? selected.rttMs : null;
+            const protocol = selected ? selected.protocol : '';
+            const threshold = clampTcpFallbackRtt(sdkConfig().tcpFallbackRttMs);
+            if (rttMs !== null && rttMs > threshold && protocol === 'udp' &&
+                !reader.forceTcp && !reader.tcpFallbackAttempted &&
+                reader.lastAnswerHasTcp === true &&
+                typeof reader.restartWithTcp === 'function') {
+                console.warn(`[ICE] initial UDP RTT ${rttMs}ms > ${threshold}ms; retrying this session over TCP`);
+                pendingEdgeMediaStream = null;
+                reader.restartWithTcp();
+                return;
+            }
             edgeMediaAttachAllowed = true;
             if (pendingEdgeMediaStream) attachEdgeMedia(pendingEdgeMediaStream, generation);
             initControlClient(whepUrl, sessionId);
@@ -4228,6 +4242,45 @@ function preferUdpSdp(sdp, label) {
     return kept.join('\r\n');
 }
 
+function sdpCandidateCounts(sdp) {
+    let udp = 0;
+    let tcp = 0;
+    for (const line of String(sdp || '').split('\r\n')) {
+        if (!line.startsWith('a=candidate:')) continue;
+        const transport = iceCandidateTransport(line);
+        if (transport === 'udp') udp++;
+        else if (transport === 'tcp') tcp++;
+    }
+    return { udp, tcp };
+}
+
+function sdpHasTcp(sdp) {
+    return sdpCandidateCounts(sdp).tcp > 0;
+}
+
+// Inverse of preferUdpSdp: keep only TCP candidates. Used for the one-shot
+// connect-time fallback when the initial UDP pair's RTT is very high and the
+// edge offers a TCP listener.
+function tcpOnlySdp(sdp, label) {
+    const text = String(sdp || '');
+    let dropped = 0;
+    const kept = [];
+    for (const line of text.split('\r\n')) {
+        if (line.startsWith('a=candidate:')) {
+            const transport = iceCandidateTransport(line);
+            if (transport !== 'tcp') {
+                dropped++;
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+    if (dropped > 0) {
+        console.warn(`[${label}] TCP-only: discarded ${dropped} non-TCP candidate(s)`);
+    }
+    return kept.join('\r\n');
+}
+
 // SELECT_LAYER reason that tells mmx this switch is the client carrying out
 // its own ABR_RECOMMEND, not a user's manual pick - must match
 // abrReasonAutoBandwidth in ppmmx's abr_ws_handler.go exactly, since the
@@ -4616,12 +4669,18 @@ class MediaMTXWebRTCReader {
     this.offerData = null;
     this.sessionUrl = null;
     this.queuedCandidates = [];
-    // Always false: pplayer is UDP-only and #setAnswer strips TCP candidates.
-    // Retained only for compatibility with old callers.
+    // Enabled only by the one-shot connect-time RTT fallback (see
+    // openControlClientWhenConnected / restartWithTcp). Normal sessions are
+    // UDP-preferred and #setAnswer strips the edge's TCP candidates.
     this.forceTcp = false;
     // Whether the last answer advertised a TCP candidate; the RTT fallback
     // only switches when the edge actually offers TCP.
     this.lastAnswerHasTcp = false;
+    // Consecutive failed attempts on the TCP fallback; after two, revert to UDP.
+    this.tcpFailures = 0;
+    // At most one connect-time TCP retry per reader, so a failed TCP path
+    // cannot re-trigger the fallback on the following UDP reconnect.
+    this.tcpFallbackAttempted = false;
     // Consecutive WHEP 404s; see STREAM_GONE_MAX_404.
     this.notFoundAttempts = 0;
     this.nonAdvertisedCodecs = [];
@@ -4718,6 +4777,16 @@ class MediaMTXWebRTCReader {
       ? err.httpStatus : undefined;
     const message = (err && typeof err === 'object' && err.message) ? err.message : String(err);
     if (this.state === 'running') {
+      // If the TCP fallback itself cannot connect, give up on it after two
+      // attempts and return to the normal UDP-preferred path.
+      if (this.forceTcp) {
+        this.tcpFailures++;
+        if (this.tcpFailures >= 2) {
+          console.warn('[ICE] TCP fallback failed twice; reverting to UDP');
+          this.forceTcp = false;
+          this.tcpFailures = 0;
+        }
+      }
       const staleSessionUrl = this.sessionUrl;
       if (this.pc !== null) {
         this.pc.close();
@@ -4937,19 +5006,62 @@ class MediaMTXWebRTCReader {
 
   #setAnswer(answer) {
     if (this.state !== 'running') throw new Error('closed');
-    // Prefer UDP: strip TCP candidates whenever the edge offers any UDP. If
-    // the answer has NO UDP candidate at all, keep its TCP candidates so ICE
-    // can fall back to TCP instead of failing.
-    const sdp = preferUdpSdp(answer, 'ICE');
-    this.forceTcp = false;
-    this.lastAnswerHasTcp = false;
+    const original = String(answer || '');
+    // Remember whether the edge offered a TCP listener, even though we strip
+    // it for the normal UDP-preferred session. The connect-time RTT check
+    // uses this to decide whether a TCP retry is possible.
+    this.lastAnswerHasTcp = sdpHasTcp(original);
+
+    let sdp;
+    if (this.forceTcp) {
+      sdp = tcpOnlySdp(original, 'ICE');
+      if (!sdpHasTcp(sdp)) {
+        // The edge did not advertise TCP after all; keep UDP rather than
+        // leaving ICE with no remote candidates.
+        console.warn('[ICE] TCP requested but the answer has no TCP candidate; keeping UDP');
+        this.forceTcp = false;
+        sdp = preferUdpSdp(original, 'ICE');
+      }
+    } else {
+      sdp = preferUdpSdp(original, 'ICE');
+    }
     return this.pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp }));
   }
 
-  // Manual TCP re-negotiation is no longer used. TCP is only selected when
-  // the edge's answer contains no UDP candidate at all (see #setAnswer).
+  // One-shot connect-time fallback: the initial UDP pair measured a very high
+  // RTT, so re-negotiate this same WHEP session over the edge's TCP listener.
+  // Only called before media is revealed (see openControlClientWhenConnected),
+  // so it never produces a visible second open. The RTT threshold is checked
+  // by the caller; this method just performs the re-negotiation.
   restartWithTcp() {
-    console.warn('[ICE] manual TCP fallback is disabled; UDP is preferred');
+    if (this.state === 'closed' || this.forceTcp || this.lastAnswerHasTcp !== true) return;
+    this.forceTcp = true;
+    this.tcpFailures = 0;
+    this.tcpFallbackAttempted = true;
+    console.warn('[ICE] initial UDP RTT too high; re-negotiating this WHEP session over TCP');
+    const staleSessionUrl = this.sessionUrl;
+    if (this.pc !== null) {
+      this.pc.close();
+      this.pc = null;
+    }
+    this.offerData = null;
+    this.sessionUrl = null;
+    this._sessionUUID = null;
+    this.queuedCandidates = [];
+    if (staleSessionUrl) {
+      fetch(staleSessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+    }
+    if (this.restartTimeout !== null) {
+      clearTimeout(this.restartTimeout);
+      this.restartTimeout = null;
+    }
+    this.state = 'restarting';
+    this.restartTimeout = window.setTimeout(() => {
+      this.restartTimeout = null;
+      if (this.state !== 'restarting') return;
+      this.state = 'running';
+      this.#start();
+    }, 0);
   }
 
   #onLocalCandidate(evt) {
@@ -4977,6 +5089,9 @@ class MediaMTXWebRTCReader {
 
   #onConnectionState() {
     if (this.state !== 'running') return;
+    if (this.pc.connectionState === 'connected') {
+      this.tcpFailures = 0;
+    }
     if (this.pc.connectionState === 'failed' || this.pc.connectionState === 'closed') {
       this.#handleError('peer connection closed');
     }
