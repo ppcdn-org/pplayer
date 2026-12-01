@@ -5152,6 +5152,10 @@ const ABR_CFG = {
     RTT_DOWNGRADE_MARGIN_MS: 120,
     RTT_STABLE_MIN_MS: 20,
     RTT_WINDOW_SAMPLES: 10,
+    // Never try a higher quality layer (including audio -> lowest video) on a
+    // link whose measured RTT is already this high: the switch itself and the
+    // larger keyframes will only add latency and stalls.
+    RTT_UPGRADE_BLOCK_MS: 800,
     FPS_LOW_RATIO: 0.75,
     SOURCE_FPS_MIN: 10,
     // Receiving video bytes but decoding no frames at all is a hard decode
@@ -5475,6 +5479,11 @@ class ABREngine {
         const rttStable = this.rttStable(s.rttMs);
         this.observeRTT(s.rttMs);
         const lowest = this.videoTrackIds[0];
+        if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS) {
+            this.audioHealthySince = null;
+            this.lastDecision = 'audio_rtt_wait';
+            return null;
+        }
         if (lowest === undefined || audioKbps <= 0 ||
             audioLossPct > ABR_CFG.LOSS_UPGRADE_PCT || !rttStable) {
             this.audioHealthySince = null;
@@ -5601,6 +5610,13 @@ class ABREngine {
 
         const mediaBad = this.badMediaStreak >= ABR_CFG.BAD_MEDIA_CONFIRMATIONS;
         if (this.upgradeTrial) {
+            // An upgrade trial on a link that is already this slow cannot be
+            // confirmed; return to the exact pre-trial layer and back off.
+            if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS) {
+                const previous = this.upgradeTrial.from;
+                this.backOffUpgrade(now);
+                return this.issueSwitch(previous, 'upgrade_rollback', now);
+            }
             const since = now - this.upgradeTrial.confirmedAt;
             const healthy = this.goodMediaStreak >= ABR_CFG.GOOD_MEDIA_CONFIRMATIONS;
             if (mediaBad || (since >= ABR_CFG.UPGRADE_TRIAL_MAX_MS && !healthy)) {
@@ -5634,6 +5650,16 @@ class ABREngine {
                 this.upgradeBackoffUntil = 0;
                 return this.issueSwitch(this.audioTrackId, 'audio_only', now);
             }
+        }
+
+        // No quality upgrade while the media path is already this slow. Reset
+        // the stability clock so the link must be under the limit for the
+        // normal observation period after RTT recovers.
+        if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS) {
+            this.stableSince = null;
+            this.lastDecision = 'rtt_hold';
+            this.lastReason = 'rtt_high';
+            return null;
         }
 
         const target = this.videoTrackIds[activeIndex + 1];

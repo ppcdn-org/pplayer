@@ -280,6 +280,36 @@ test('even the lowest video layer parks on audio under sustained severe loss', (
     assert.equal(abr.engine.audioOnlyAuto, true);
 });
 
+test('RTT above 800ms blocks quality upgrades', () => {
+    const abr = fixture(2);
+    abr.hold(30, { rttMs: 900 });
+    assert.equal(abr.engine.currentTrackId, 2);
+    assert.equal(abr.engine.pendingTrackId, null);
+    assert.equal(abr.engine.lastDecision, 'rtt_hold');
+});
+
+test('RTT above 800ms rolls back an active upgrade trial', () => {
+    const abr = fixture(2);
+    abr.hold(14, { incomingKbps: 1_300 });
+    assert.equal(abr.tick({ incomingKbps: 1_300 }).targetTrackId, 1);
+    abr.engine.notifyLayerSwitched(1);
+    const slow = { rttMs: 900, incomingKbps: 1_300 };
+    abr.hold(4, slow);
+    const rollback = abr.tick(slow);
+    assert.equal(rollback.reason, 'upgrade_rollback');
+    assert.equal(rollback.targetTrackId, 2);
+    abr.assertNoFetch();
+});
+
+test('RTT above 800ms blocks audio-only recovery to video', () => {
+    const abr = parkOnAudio();
+    abr.hold(4, audioOnly);
+    abr.hold(1, audioOnly);
+    abr.hold(30, { ...audioOnly, rttMs: 900 });
+    assert.equal(abr.engine.pendingTrackId, null);
+    assert.equal(abr.engine.audioOnlyAuto, true);
+});
+
 test('audio-only recovers to the lowest video layer after sustained healthy audio', () => {
     const abr = parkOnAudio();
     abr.hold(4, audioOnly);
