@@ -4267,6 +4267,43 @@ if (typeof crypto !== "undefined" && !crypto.randomUUID) {
 const MAX_TRANSPORT_SWITCHES = 2;
 const TRANSPORT_STABLE_RESET_MS = 15000;
 
+// Remember which ICE transport actually connected last. The next WHEP
+// connection starts with it (TCP-only or UDP-preferred SDP) for 30 minutes,
+// so a network that needs TCP is not rediscovered by failing UDP first on
+// every reload. Any later successful connection refreshes both values.
+const ICE_TRANSPORT_STORAGE_KEY = 'pplayer.iceTransport.v1';
+const ICE_TRANSPORT_TTL_MS = 30 * 60 * 1000;
+
+function readRememberedIceTransport() {
+    try {
+        if (typeof localStorage === 'undefined') return null;
+        const raw = localStorage.getItem(ICE_TRANSPORT_STORAGE_KEY);
+        if (!raw) return null;
+        const saved = JSON.parse(raw);
+        if (!saved || (saved.transport !== 'tcp' && saved.transport !== 'udp')) {
+            return null;
+        }
+        if (!Number.isFinite(saved.expiresAt) || Date.now() >= saved.expiresAt) {
+            localStorage.removeItem(ICE_TRANSPORT_STORAGE_KEY);
+            return null;
+        }
+        return saved.transport;
+    } catch (e) {
+        return null;
+    }
+}
+
+function rememberIceTransport(transport) {
+    try {
+        if (transport !== 'tcp' && transport !== 'udp') return;
+        if (typeof localStorage === 'undefined') return;
+        localStorage.setItem(ICE_TRANSPORT_STORAGE_KEY, JSON.stringify({
+            transport,
+            expiresAt: Date.now() + ICE_TRANSPORT_TTL_MS,
+        }));
+    } catch (e) { /* private mode / storage disabled */ }
+}
+
 // WHEP prefers UDP when the edge offers it. SDP filtering also supports
 // explicitly selecting TCP for a startup retry.
 function iceCandidateTransport(value) {
@@ -4733,9 +4770,10 @@ class MediaMTXWebRTCReader {
     this.offerData = null;
     this.sessionUrl = null;
     this.queuedCandidates = [];
-    // Each new reader starts with UDP preference. A one-shot startup retry
-    // can explicitly select TCP when the current session supports it.
-    this.forceTcp = false;
+    // Start with the transport that last connected successfully (30min TTL);
+    // otherwise UDP preference. A one-shot startup retry can still explicitly
+    // select TCP when the current session supports it.
+    this.forceTcp = readRememberedIceTransport() === 'tcp';
     // Whether the last answer advertised a TCP candidate; the RTT fallback
     // only switches when the edge actually offers TCP.
     this.lastAnswerHasTcp = false;
@@ -5202,6 +5240,10 @@ class MediaMTXWebRTCReader {
   #onConnectionState() {
     if (this.state !== 'running') return;
     if (this.pc.connectionState === 'connected') {
+      // This transport just worked; make the next connection start with it.
+      // forceTcp matches the SDP actually applied by #setAnswer (the answer
+      // with no TCP sets it back to false).
+      rememberIceTransport(this.forceTcp ? 'tcp' : 'udp');
       // Only a connection that stays up resets the transport-switch budget;
       // connect/fail flapping must not re-enable an unbounded UDP/TCP loop.
       if (this.transportStableTimer !== null) {
