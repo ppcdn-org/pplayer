@@ -481,10 +481,6 @@ const TCP_FALLBACK_MIN_INCOMING_BPS = 2_500_000;
 // the existing WHEP session over the edge's TCP listener.
 const MEDIA_RTT_TCP_RECONNECT_MS = 2000;
 const MEDIA_RTT_TCP_CONFIRMATIONS = 2;
-// Cap UDP<->TCP transport flapping. A transport that has actually stayed
-// connected for this long resets the budget for a later network change.
-const MAX_TRANSPORT_SWITCHES = 2;
-const TRANSPORT_STABLE_RESET_MS = 15000;
 const P2P_UNAVAILABLE_TTL_MS = 30000;
 const TOKEN_CACHE_MARGIN_MS = 30000;
 const viewerTokenCache = new Map();
@@ -3553,8 +3549,8 @@ async function updateStats() {
             reader.pc.connectionState === 'connected';
         if (edgeReaderConnected && isVideoActive &&
             !reader.forceTcp && reader.lastAnswerHasTcp === true &&
-            reader.canSwitchTransport() &&
-            Number.isFinite(rttMs) && rttMs > MEDIA_RTT_TCP_RECONNECT_MS) {
+            Number.isFinite(rttMs) && rttMs > MEDIA_RTT_TCP_RECONNECT_MS &&
+            reader.canSwitchTransport()) {
             mediaRttHighStreak++;
             if (mediaRttHighStreak >= MEDIA_RTT_TCP_CONFIRMATIONS) {
                 mediaRttHighStreak = 0;
@@ -4265,6 +4261,11 @@ if (typeof crypto !== "undefined" && !crypto.randomUUID) {
         });
     };
 }
+
+// Cap UDP<->TCP transport flapping. A transport that has actually stayed
+// connected for this long resets the budget for a later network change.
+const MAX_TRANSPORT_SWITCHES = 2;
+const TRANSPORT_STABLE_RESET_MS = 15000;
 
 // WHEP prefers UDP when the edge offers it. SDP filtering also supports
 // explicitly selecting TCP for a startup retry.
