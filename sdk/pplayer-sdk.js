@@ -476,6 +476,11 @@ const DEFAULT_NAT_PROBE_GRACE_MS = 800;
 // the selected pair. TCP loss recovery can add delay on a congested link.
 const DEFAULT_TCP_FALLBACK_RTT_MS = 300;
 const TCP_FALLBACK_MIN_INCOMING_BPS = 2_500_000;
+// Mid-session escape hatch: even a connected UDP pair can become unusable
+// (very high media RTT). Two consecutive 1Hz samples above this renegotiate
+// the existing WHEP session over the edge's TCP listener.
+const MEDIA_RTT_TCP_RECONNECT_MS = 2000;
+const MEDIA_RTT_TCP_CONFIRMATIONS = 2;
 const P2P_UNAVAILABLE_TTL_MS = 30000;
 const TOKEN_CACHE_MARGIN_MS = 30000;
 const viewerTokenCache = new Map();
@@ -692,6 +697,7 @@ catchUpController.setEnabled(CATCHUP_ENABLED);
 // front-end buffering/catch-up tuning fixes since no decodable frame is
 // ever arriving in the first place.
 let abrDowngradeAt = 0;
+let mediaRttHighStreak = 0;
 // If auto audio-only itself receives no audio, the session really is stuck
 // (the old StallWatchdog restart scenario); restart instead of leaving a
 // silent snapshot on screen forever.
@@ -1930,6 +1936,14 @@ function negotiateAndConnect(generation, url, codecType) {
         onICEConnected: (pc) => maybeEarlyTcpFallback(pc, generation),
         onTrack: (evt) => {
             if (generation !== readerGeneration) return;
+            if (evt.track.kind === 'video') {
+                // A new video track means a new session/transport (including
+                // the mid-session TCP re-negotiation): no old layer render or
+                // RTT streak carries over to it.
+                pendingLayerRender = null;
+                restoreLayerRenderBuffer();
+                mediaRttHighStreak = 0;
+            }
             if (evt.track.kind === 'video' || evt.track.kind === 'audio') {
                 if (evt.streams[0]) currentMediaStream = evt.streams[0];
                 const stream = evt.streams[0] || currentMediaStream;
@@ -3526,6 +3540,28 @@ async function updateStats() {
         const incomingKbps = Number.isFinite(networkStats?.availableIncomingBitrate)
             ? networkStats.availableIncomingBitrate / 1000
             : 0;
+        // Periodic mid-session media RTT check: a UDP pair that is connected
+        // but reads above 2s is effectively unusable. Renegotiate this same
+        // WHEP session over TCP (one-shot per reader; the reader reverts to
+        // UDP after repeated TCP failures).
+        const edgeReaderConnected = activePlaybackPathName === 'edge' &&
+            reader && activePlaybackPath === reader &&
+            reader.state === 'running' && reader.pc &&
+            reader.pc.connectionState === 'connected';
+        if (edgeReaderConnected && isVideoActive &&
+            !reader.forceTcp && !reader.tcpFallbackAttempted &&
+            reader.lastAnswerHasTcp === true &&
+            Number.isFinite(rttMs) && rttMs > MEDIA_RTT_TCP_RECONNECT_MS) {
+            mediaRttHighStreak++;
+            if (mediaRttHighStreak >= MEDIA_RTT_TCP_CONFIRMATIONS) {
+                mediaRttHighStreak = 0;
+                console.warn(`[ICE] Media RTT ${Math.round(rttMs)}ms > ` +
+                    `${MEDIA_RTT_TCP_RECONNECT_MS}ms; re-negotiating this WHEP session over TCP`);
+                reader.restartWithTcp();
+            }
+        } else {
+            mediaRttHighStreak = 0;
+        }
         if (abrEngine && typeof abrEngine.update === 'function' && controlClient &&
             activePlaybackPathName === 'edge' &&
             controlClient.ws && controlClient.ws.readyState === WebSocket.OPEN) {
@@ -5071,17 +5107,18 @@ class MediaMTXWebRTCReader {
     return this.pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp }));
   }
 
-  // One-shot connect-time fallback: the initial UDP pair measured a very high
-  // RTT, so re-negotiate this same WHEP session over the edge's TCP listener.
-  // Only called before media is revealed (see openControlClientWhenConnected),
-  // so it never produces a visible second open. The RTT threshold is checked
-  // by the caller; this method just performs the re-negotiation.
+  // One-shot fallback: either the initial UDP pair measured a very high RTT,
+  // or a connected session's media RTT crossed the mid-session threshold.
+  // Re-negotiate this same WHEP session over the edge's TCP listener. It
+  // closes the current PC and reuses this reader, so a mid-session call is a
+  // brief reconnect of the existing player, not a second video open. The RTT
+  // threshold is checked by the caller; this method just performs the switch.
   restartWithTcp() {
     if (this.state === 'closed' || this.forceTcp || this.lastAnswerHasTcp !== true) return;
     this.forceTcp = true;
     this.tcpFailures = 0;
     this.tcpFallbackAttempted = true;
-    console.warn('[ICE] initial UDP RTT too high; re-negotiating this WHEP session over TCP');
+    console.warn('[ICE] re-negotiating this WHEP session over TCP');
     const staleSessionUrl = this.sessionUrl;
     if (this.pc !== null) {
       this.pc.close();
