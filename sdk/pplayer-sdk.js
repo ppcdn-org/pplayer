@@ -5282,10 +5282,16 @@ const ABR_CFG = {
     PROBE_DOWNGRADE_CONFIRMATIONS: 2,
     UPGRADE_PROBATION_MS: 15000,
     UPGRADE_BACKOFF_MS: 90000,
+    // After a low-FPS downgrade, suppress upgrades for a doubling window so a
+    // layer the decoder cannot sustain is not immediately re-selected (the
+    // probe can still read plenty of bandwidth while the layer itself does
+    // not decode in real time).
+    UPGRADE_BACKOFF_MAX_MS: 8 * 60 * 1000,
+    UPGRADE_BACKOFF_RESET_MS: 2 * 60 * 1000,
 
     SOURCE_FPS_MIN: 24,
     FPS_LOW_RATIO: 0.75,
-    FPS_LOW_CONFIRMATIONS: 2,
+    FPS_LOW_CONFIRMATIONS: 3,
 
     // A switch is made only after this many consecutive probe samples agree
     // on the same target rung. Severe downgrades (2+ rungs below the current
@@ -5454,6 +5460,9 @@ class ABREngine {
         this.measuredKbpsByTrack = {};
         this.lastLadderKey = '';
         this.layerSettledAt = 0;
+        this.upgradeBackoffUntil = 0;
+        this.upgradeBackoffMs = ABR_CFG.UPGRADE_BACKOFF_MS;
+        this.stableSince = 0;
 
         this.lastDecision = 'idle';
         this.lastReason = '';
@@ -5483,6 +5492,10 @@ class ABREngine {
         this.lastProbeSampleUsedAt = 0;
         this.probeLowConfirm = 0;
         this.probeLowTarget = null;
+        // A new network/session path: retry upgrades from the base backoff.
+        this.upgradeBackoffUntil = 0;
+        this.upgradeBackoffMs = ABR_CFG.UPGRADE_BACKOFF_MS;
+        this.stableSince = 0;
     }
 
     // currentVideoWidth is used only to guess the starting layer when the
@@ -5941,6 +5954,37 @@ class ABREngine {
             return null;
         }
 
+        // Decoded-FPS shortfall is a direct "this layer does not play" signal.
+        // A bandwidth probe can still read plenty while the decoder cannot
+        // keep up at real time (Slow 4G + 720p is exactly this case), so step
+        // down and damp re-upgrades that would just fail again.
+        const sourceFps = Number(s.sourceFps) || 0;
+        const fps = Number(s.fps) || 0;
+        const lowFpsNow = sourceFps >= ABR_CFG.SOURCE_FPS_MIN && fps > 0 &&
+            fps < sourceFps * ABR_CFG.FPS_LOW_RATIO;
+        this.fpsLowStreak = lowFpsNow ? this.fpsLowStreak + 1 : 0;
+        const fpsLow = this.fpsLowStreak >= ABR_CFG.FPS_LOW_CONFIRMATIONS;
+
+        if (fpsLow) {
+            this.stableSince = 0;
+        } else if (this.stableSince === 0) {
+            this.stableSince = now;
+        } else if (this.upgradeBackoffMs > ABR_CFG.UPGRADE_BACKOFF_MS &&
+                   now - this.stableSince >= ABR_CFG.UPGRADE_BACKOFF_RESET_MS) {
+            this.upgradeBackoffMs = ABR_CFG.UPGRADE_BACKOFF_MS;
+            this.upgradeBackoffUntil = 0;
+        }
+
+        if (fpsLow && activeIndex > 0) {
+            const target = this.videoTrackIds[activeIndex - 1];
+            this.fpsLowStreak = 0;
+            this.upgradeBackoffUntil = now + this.upgradeBackoffMs;
+            this.upgradeBackoffMs = Math.min(this.upgradeBackoffMs * 2,
+                ABR_CFG.UPGRADE_BACKOFF_MAX_MS);
+            this.stableSince = 0;
+            return this.issueSwitch(target, 'fps_low', now);
+        }
+
         // Refresh the probe in the background; this tick uses the last one.
         this.maybeProbe();
 
@@ -5958,6 +6002,14 @@ class ABREngine {
             this.targetConfirmCount = 0;
             this.lastDecision = 'hold';
             this.lastReason = '';
+            return null;
+        }
+
+        // Probe-driven upgrades stay suppressed for the low-FPS backoff; a
+        // downgrade target is still allowed through.
+        if (wanted.direction === 'upgrade' && now < this.upgradeBackoffUntil) {
+            this.lastDecision = 'upgrade_backoff';
+            this.lastReason = 'fps_low';
             return null;
         }
 
