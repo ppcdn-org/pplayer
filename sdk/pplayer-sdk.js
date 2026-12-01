@@ -476,6 +476,25 @@ const DEFAULT_NAT_PROBE_GRACE_MS = 800;
 // the selected pair. TCP loss recovery can add delay on a congested link.
 const DEFAULT_TCP_FALLBACK_RTT_MS = 300;
 const TCP_FALLBACK_MIN_INCOMING_BPS = 2_500_000;
+
+// Network Information API hint. It is advisory (Chrome DevTools throttling
+// does not always update it), but on a real 3G/2G handover it lets ABR avoid
+// upgrading and proactively cap at the lowest video layer instead of first
+// stepping up into a switch the link cannot survive.
+function effectiveNetworkType() {
+    try {
+        const c = typeof navigator !== 'undefined' &&
+            (navigator.connection || navigator.mozConnection || navigator.webkitConnection);
+        return String((c && c.effectiveType) || '').toLowerCase();
+    } catch (e) {
+        return '';
+    }
+}
+
+function isSlowNetworkType() {
+    const t = effectiveNetworkType();
+    return t === 'slow-2g' || t === '2g' || t === '3g';
+}
 const P2P_UNAVAILABLE_TTL_MS = 30000;
 const TOKEN_CACHE_MARGIN_MS = 30000;
 const viewerTokenCache = new Map();
@@ -3516,6 +3535,19 @@ async function updateStats() {
         const incomingKbps = Number.isFinite(networkStats?.availableIncomingBitrate)
             ? networkStats.availableIncomingBitrate / 1000
             : 0;
+        const slowNetwork = isSlowNetworkType();
+        if (slowNetwork && abrEngine.isAutoMode && controlClient && !videoPaused &&
+            abrEngine.pendingTrackId === null && abrEngine.videoTrackIds.length > 0) {
+            const lowestVideo = abrEngine.videoTrackIds[0];
+            if (abrEngine.videoTrackIds.includes(abrEngine.currentTrackId) &&
+                abrEngine.currentTrackId !== lowestVideo) {
+                const capDecision = abrEngine.issueSwitch(lowestVideo, 'slow_network', performance.now());
+                if (capDecision) {
+                    abrDowngradeAt = performance.now();
+                    switchMediaTrack(capDecision.targetTrackId, ABR_REASON_AUTO_BANDWIDTH);
+                }
+            }
+        }
         if (abrEngine && typeof abrEngine.update === 'function' && controlClient &&
             activePlaybackPathName === 'edge' &&
             controlClient.ws && controlClient.ws.readyState === WebSocket.OPEN) {
@@ -3532,6 +3564,7 @@ async function updateStats() {
                 candidatePairId: networkStats?.id ?? null,
                 isVideoActive,
                 layerSwitchRendering,
+                isSlowNetwork: slowNetwork,
             });
             if (abrDecision && abrDecision.targetTrackId !== undefined &&
                 abrDecision.targetTrackId !== null &&
@@ -4800,6 +4833,16 @@ class MediaMTXWebRTCReader {
           this.forceTcp = false;
           this.tcpFailures = 0;
         }
+      } else if (!this.tcpFallbackAttempted && this.lastAnswerHasTcp === true) {
+        // A UDP-preferred session that never reached 'connected' is not the
+        // high-RTT case the startup fallback handles; it usually means UDP
+        // itself is unusable on this network (mobile / 3G transitions, UDP
+        // blocked). Retry the next WHEP once over the edge's TCP listener
+        // before falling back to plain UDP reconnect attempts.
+        this.forceTcp = true;
+        this.tcpFallbackAttempted = true;
+        this.tcpFailures = 0;
+        console.warn('[ICE] UDP-preferred session failed to connect; retrying over TCP');
       }
       const staleSessionUrl = this.sessionUrl;
       if (this.pc !== null) {
@@ -5484,6 +5527,11 @@ class ABREngine {
         const rttStable = this.rttStable(s.rttMs);
         this.observeRTT(s.rttMs);
         const lowest = this.videoTrackIds[0];
+        if (s.isSlowNetwork === true) {
+            this.audioHealthySince = null;
+            this.lastDecision = 'audio_network_wait';
+            return null;
+        }
         if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS ||
             now < this.rttBlockedUntil) {
             this.audioHealthySince = null;
@@ -5627,7 +5675,8 @@ class ABREngine {
         if (this.upgradeTrial) {
             // An upgrade trial on a link that is already this slow cannot be
             // confirmed; return to the exact pre-trial layer and back off.
-            if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS ||
+            if (s.isSlowNetwork === true ||
+                Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS ||
                 now < this.rttBlockedUntil) {
                 const previous = this.upgradeTrial.from;
                 this.backOffUpgrade(now);
@@ -5671,11 +5720,12 @@ class ABREngine {
         // No quality upgrade while the media path is already this slow. Reset
         // the stability clock so the link must be under the limit for the
         // normal observation period after RTT recovers.
-        if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS ||
+        if (s.isSlowNetwork === true ||
+            Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS ||
             now < this.rttBlockedUntil) {
             this.stableSince = null;
-            this.lastDecision = 'rtt_hold';
-            this.lastReason = 'rtt_high';
+            this.lastDecision = s.isSlowNetwork === true ? 'network_hold' : 'rtt_hold';
+            this.lastReason = s.isSlowNetwork === true ? 'slow_network' : 'rtt_high';
             return null;
         }
 

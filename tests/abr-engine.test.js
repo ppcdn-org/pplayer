@@ -280,6 +280,23 @@ test('even the lowest video layer parks on audio under sustained severe loss', (
     assert.equal(abr.engine.audioOnlyAuto, true);
 });
 
+test('a slow network type blocks quality upgrades', () => {
+    const abr = fixture(1);
+    abr.hold(30, { isSlowNetwork: true });
+    assert.equal(abr.engine.currentTrackId, 1);
+    assert.equal(abr.engine.pendingTrackId, null);
+    assert.equal(abr.engine.lastDecision, 'network_hold');
+});
+
+test('a slow network type blocks audio-only recovery to video', () => {
+    const abr = parkOnAudio();
+    abr.hold(4, audioOnly);
+    abr.hold(1, audioOnly);
+    abr.hold(30, { ...audioOnly, isSlowNetwork: true });
+    assert.equal(abr.engine.pendingTrackId, null);
+    assert.equal(abr.engine.audioOnlyAuto, true);
+});
+
 test('RTT above 800ms blocks quality upgrades', () => {
     const abr = fixture(2);
     abr.hold(30, { rttMs: 900 });
