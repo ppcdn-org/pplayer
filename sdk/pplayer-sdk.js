@@ -1984,6 +1984,9 @@ function negotiateAndConnect(generation, url, codecType) {
         // If the TCP fallback itself fails repeatedly, forget the preference
         // so the next session starts on UDP again.
         onTcpFallbackFailed: () => clearTcpPreferred(whepHost(url)),
+        // Check the ICE RTT as soon as ICE is connected (before DTLS) so a
+        // slow UDP path can be replaced by TCP earlier.
+        onICEConnected: (pc) => maybeEarlyTcpFallback(pc, generation),
         // Longer pause between retries on a weak mobile link so retries do
         // not saturate the link and prolong the outage.
         retryPause: (isVerySlowNetwork() || networkAudioOnly) ? 6000 : 2000,
@@ -2169,6 +2172,44 @@ function logSelectedCandidatePair(pc) {
     }).catch(() => null);
 }
 
+function tcpFallbackEvaluation(selected) {
+    if (!selected) return null;
+    const rttMs = selected.rttMs;
+    const protocol = selected.protocol;
+    const threshold = clampTcpFallbackRtt(sdkConfig().tcpFallbackRttMs);
+    const baseRttMs = (timeSync && Number.isFinite(timeSync.lastSyncRttMs))
+        ? Number(timeSync.lastSyncRttMs) : null;
+    const fastStableNetwork = fastStableNetworkForTcp() &&
+        (baseRttMs === null || baseRttMs < 150);
+    const udpAnomalouslySlow = rttMs !== null && rttMs > threshold &&
+        (baseRttMs === null || rttMs > baseRttMs * 3);
+    return { rttMs, protocol, threshold, fastStableNetwork, udpAnomalouslySlow };
+}
+
+// Early version: ICE just connected, before DTLS. Restarting now avoids
+// paying the slow UDP DTLS handshake only to switch afterwards.
+function maybeEarlyTcpFallback(pc, generation) {
+    if (generation !== readerGeneration) return;
+    if (!reader || reader.pc !== pc) return;
+    if (reader.forceTcp || reader.tcpFallbackAttempted || reader.tcpEarlyChecked) return;
+    reader.tcpEarlyChecked = true;
+    if (!reader.sessionUrl) return;
+
+    logSelectedCandidatePair(pc).then((selected) => {
+        if (generation !== readerGeneration || !reader || reader.pc !== pc) return;
+        const ev = tcpFallbackEvaluation(selected);
+        if (!ev) return;
+        if (ev.udpAnomalouslySlow && ev.protocol === 'udp' && ev.fastStableNetwork &&
+            reader.lastAnswerHasTcp === true &&
+            typeof reader.restartWithTcp === 'function') {
+            console.warn(`[ICE] early UDP RTT ${ev.rttMs}ms > ${ev.threshold}ms on a stable network; switching to TCP before DTLS`);
+            markTcpPreferred(whepHost(reader.conf && reader.conf.url));
+            pendingEdgeMediaStream = null;
+            reader.restartWithTcp();
+        }
+    });
+}
+
 function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) {
     const pc = reader.pc;
     const open = () => {
@@ -2183,22 +2224,12 @@ function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) 
         // produce a second visible open.
         logSelectedCandidatePair(pc).then((selected) => {
             if (generation !== readerGeneration || reader !== activePlaybackPath) return;
-            const rttMs = selected ? selected.rttMs : null;
-            const protocol = selected ? selected.protocol : '';
-            const threshold = clampTcpFallbackRtt(sdkConfig().tcpFallbackRttMs);
-
-            const baseRttMs = (timeSync && Number.isFinite(timeSync.lastSyncRttMs))
-                ? Number(timeSync.lastSyncRttMs) : null;
-            const fastStableNetwork = fastStableNetworkForTcp() &&
-                (baseRttMs === null || baseRttMs < 150);
-            const udpAnomalouslySlow = rttMs !== null && rttMs > threshold &&
-                (baseRttMs === null || rttMs > baseRttMs * 3);
-
-            if (udpAnomalouslySlow && protocol === 'udp' && fastStableNetwork &&
+            const ev = tcpFallbackEvaluation(selected);
+            if (ev && ev.udpAnomalouslySlow && ev.protocol === 'udp' && ev.fastStableNetwork &&
                 !reader.forceTcp && !reader.tcpFallbackAttempted &&
                 reader.lastAnswerHasTcp === true &&
                 typeof reader.restartWithTcp === 'function') {
-                console.warn(`[ICE] initial UDP RTT ${rttMs}ms > ${threshold}ms on a stable network; retrying this session over TCP`);
+                console.warn(`[ICE] initial UDP RTT ${ev.rttMs}ms > ${ev.threshold}ms on a stable network; retrying this session over TCP`);
                 // Remember this edge's bad UDP path for a short TTL so the
                 // next play starts on TCP immediately instead of paying this
                 // slow UDP handshake again.
@@ -2207,8 +2238,8 @@ function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) 
                 reader.restartWithTcp();
                 return;
             }
-            if (rttMs !== null && rttMs > threshold && protocol === 'udp') {
-                console.log(`[ICE] UDP RTT ${rttMs}ms is high but the network is weak; staying on UDP`);
+            if (ev && ev.rttMs !== null && ev.rttMs > ev.threshold && ev.protocol === 'udp') {
+                console.log(`[ICE] UDP RTT ${ev.rttMs}ms is high but the network is weak; staying on UDP`);
             }
             edgeMediaAttachAllowed = true;
             if (pendingEdgeMediaStream) attachEdgeMedia(pendingEdgeMediaStream, generation);
@@ -4741,6 +4772,8 @@ class MediaMTXWebRTCReader {
     // cannot re-trigger the fallback on the following UDP reconnect. A cached
     // TCP start counts as already attempted.
     this.tcpFallbackAttempted = this.forceTcp;
+    // The ICE-connected early check runs once per reader.
+    this.tcpEarlyChecked = false;
     // Consecutive WHEP 404s; see STREAM_GONE_MAX_404.
     this.notFoundAttempts = 0;
     this.nonAdvertisedCodecs = [];
@@ -4987,6 +5020,15 @@ class MediaMTXWebRTCReader {
     this.#preferVideoCodec(videoTransceiver);
 
     this.pc.onicecandidate = (evt) => this.#onLocalCandidate(evt);
+    // ICE connectivity is known before DTLS finishes; the RTT fallback can
+    // therefore restart over TCP before paying the UDP DTLS handshake.
+    this.pc.oniceconnectionstatechange = () => {
+      const state = this.pc ? this.pc.iceConnectionState : '';
+      if ((state === 'connected' || state === 'completed') &&
+          typeof this.conf.onICEConnected === 'function') {
+        try { this.conf.onICEConnected(this.pc); } catch (e) { /* ignore */ }
+      }
+    };
     this.pc.onconnectionstatechange = () => this.#onConnectionState();
     this.pc.ontrack = (evt) => this.#onTrack(evt);
 
