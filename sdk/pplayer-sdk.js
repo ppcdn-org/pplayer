@@ -483,7 +483,7 @@ const MEDIA_RTT_TCP_RECONNECT_MS = 2000;
 const MEDIA_RTT_TCP_CONFIRMATIONS = 2;
 // Cap UDP<->TCP transport flapping. A transport that has actually stayed
 // connected for this long resets the budget for a later network change.
-const MAX_TRANSPORT_SWITCHES = 4;
+const MAX_TRANSPORT_SWITCHES = 2;
 const TRANSPORT_STABLE_RESET_MS = 15000;
 const P2P_UNAVAILABLE_TTL_MS = 30000;
 const TOKEN_CACHE_MARGIN_MS = 30000;
