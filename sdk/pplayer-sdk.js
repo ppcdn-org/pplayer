@@ -3549,8 +3549,7 @@ async function updateStats() {
             reader.state === 'running' && reader.pc &&
             reader.pc.connectionState === 'connected';
         if (edgeReaderConnected && isVideoActive &&
-            !reader.forceTcp && !reader.tcpFallbackAttempted &&
-            reader.lastAnswerHasTcp === true &&
+            !reader.forceTcp && reader.lastAnswerHasTcp === true &&
             Number.isFinite(rttMs) && rttMs > MEDIA_RTT_TCP_RECONNECT_MS) {
             mediaRttHighStreak++;
             if (mediaRttHighStreak >= MEDIA_RTT_TCP_CONFIRMATIONS) {
@@ -4735,7 +4734,7 @@ class MediaMTXWebRTCReader {
     // Whether the last answer advertised a TCP candidate; the RTT fallback
     // only switches when the edge actually offers TCP.
     this.lastAnswerHasTcp = false;
-    // Consecutive failed attempts on the TCP fallback; after two, revert to UDP.
+    // Failed attempts on the current TCP session; a failure reverts to UDP.
     this.tcpFailures = 0;
     // A failed TCP path cannot re-trigger the fallback on the UDP reconnect.
     this.tcpFallbackAttempted = false;
@@ -4837,25 +4836,23 @@ class MediaMTXWebRTCReader {
       ? err.httpStatus : undefined;
     const message = (err && typeof err === 'object' && err.message) ? err.message : String(err);
     if (this.state === 'running') {
-      // If the TCP fallback itself cannot connect, give up on it after two
-      // attempts and return to the normal UDP-preferred path.
+      // Alternate transports when a session cannot connect: UDP failure ->
+      // TCP (when the edge advertises a TCP listener), TCP failure -> UDP.
+      // This is deliberately not one-shot in either direction: whichever
+      // transport is blocked can be abandoned for the other on the next
+      // reconnect. A successful connection resets tcpFailures (#onConnectionState).
       if (this.forceTcp) {
         this.tcpFailures++;
-        if (this.tcpFailures >= 2) {
-          console.warn('[ICE] TCP fallback failed twice; reverting to UDP');
+        if (this.tcpFailures >= 1) {
+          console.warn('[ICE] TCP session failed to connect; reverting to UDP');
           this.forceTcp = false;
           this.tcpFailures = 0;
         }
-      } else if (!this.tcpFallbackAttempted && this.lastAnswerHasTcp === true) {
-        // A UDP-preferred session that never reached 'connected' is not the
-        // high-RTT case the startup fallback handles; it usually means UDP
-        // itself is unusable on this network (mobile / 3G transitions, UDP
-        // blocked). Retry the next WHEP once over the edge's TCP listener
-        // before falling back to plain UDP reconnect attempts.
+      } else if (this.lastAnswerHasTcp === true) {
+        console.warn('[ICE] UDP session failed to connect; retrying over TCP');
         this.forceTcp = true;
         this.tcpFallbackAttempted = true;
         this.tcpFailures = 0;
-        console.warn('[ICE] UDP-preferred session failed to connect; retrying over TCP');
       }
       const staleSessionUrl = this.sessionUrl;
       if (this.pc !== null) {

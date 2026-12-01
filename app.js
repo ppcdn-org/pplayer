@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=20261201-abr14';
+import PPPlayer from './sdk/pplayer-sdk.js?v=20261201-abr15';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -314,7 +314,9 @@ async function exitPlayback() {
     playing = false;
     playStartedAt = 0;
     try {
-        await player.exit();
+        // Stop is a real stop, not a warm-session park: keeping the WHEP
+        // session alive made the key look like a brief pause.
+        await player.exit({ force: true });
     } catch (error) {
         console.warn('[app] exit failed:', error);
     }
