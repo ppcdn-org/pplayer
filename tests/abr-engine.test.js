@@ -27,7 +27,7 @@ const healthy = {
     lossPct: 0,
 };
 
-function fixture(activeId = 1) {
+function fixture(activeId = 1, trackList = tracks) {
     let time = 0;
     let fetchCalls = 0;
     const modules = {};
@@ -43,7 +43,7 @@ function fixture(activeId = 1) {
     const exports = {};
     modules['/abr-engine.mjs']({}, exports);
     const engine = new exports.ABREngine();
-    engine.setTracks(tracks, activeId);
+    engine.setTracks(trackList, activeId);
     return {
         engine,
         advance(ms) { time += ms; },
@@ -72,6 +72,25 @@ test('sustained RTP congestion downgrades during warmup', () => {
     assert.equal(abr.engine.pendingTrackId, null);
     assert.equal(abr.engine.currentTrackId, 2);
     assert.ok(abr.engine.upgradeBackoffUntil > 0);
+});
+
+test('a congestion downgrade drops two rungs (1440 -> 720, 1080 -> 360)', () => {
+    const fourTracks = [
+        { id: 3, type: 'video', bitrate: 400_000, width: 640, height: 360 },
+        { id: 2, type: 'video', bitrate: 800_000, width: 1280, height: 720 },
+        { id: 1, type: 'video', bitrate: 1_600_000, width: 1920, height: 1080 },
+        { id: 0, type: 'video', bitrate: 3_200_000, width: 2560, height: 1440 },
+    ];
+    const congestion = { lossPct: 2, rttMs: 250 };
+    for (const [active, expected] of [[0, 2], [1, 3]]) {
+        const abr = fixture(active, fourTracks);
+        abr.advance(5_000);
+        abr.tick();
+        abr.hold(2, congestion);
+        const decision = abr.tick(congestion);
+        assert.equal(decision.reason, 'congestion');
+        assert.equal(decision.targetTrackId, expected);
+    }
 });
 
 test('brief loss and a stable low-FPS source keep the current layer', () => {

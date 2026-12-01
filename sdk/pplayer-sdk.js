@@ -5188,11 +5188,13 @@ class ABREngine {
         return abrTrackKbps(this.trackRegistry[trackId]);
     }
 
-    // One rung down, or null at the bottom. Downgrades step rather than jump
-    // to a measured target: the reported bitrates are approximations, so a
-    // multi-rung jump based on them can skip past a perfectly usable layer.
+    // Downgrades drop two rungs at once: 1440p -> 720p and 1080p -> 360p
+    // (and 720p -> 360p when only that one rung remains). Clamp to the
+    // lowest layer. Upgrade rollback is separate and returns to the exact
+    // layer the trial came from.
     stepDownTarget(activeIndex) {
-        return activeIndex > 0 ? this.videoTrackIds[activeIndex - 1] : null;
+        if (activeIndex <= 0) return null;
+        return this.videoTrackIds[Math.max(0, activeIndex - 2)];
     }
 
     // Best estimate of what a layer costs, in kbps. Measured received bitrate
