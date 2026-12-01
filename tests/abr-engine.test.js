@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+// Load the bundle's ABR module without starting the DOM and WebRTC SDK.
+const sdk = readFileSync(new URL('../sdk/pplayer-sdk.js', import.meta.url), 'utf8');
+const moduleStart = sdk.indexOf('__modules["/abr-engine.mjs"]');
+const moduleEnd = sdk.indexOf('__modules["/sei-timestamp.mjs"]', moduleStart);
+assert.ok(moduleStart >= 0 && moduleEnd > moduleStart);
+const abrModule = sdk.slice(moduleStart, moduleEnd);
+const tracks = [
+    { id: 2, type: 'video', bitrate: 400_000, width: 712, height: 400 },
+    { id: 1, type: 'video', bitrate: 800_000, width: 960, height: 540 },
+    { id: 0, type: 'video', bitrate: 1_600_000, width: 1600, height: 900 },
+];
+const healthy = {
+    hasVideoSample: true,
+    isVideoActive: true,
+    videoKbps: 500,
+    audioKbps: 64,
+    incomingKbps: 0,
+    sourceFps: 30,
+    fps: 30,
+    rttMs: 50,
+    candidatePairId: 'candidate-a',
+    lossPct: 0,
+};
+
+function fixture(activeId = 1) {
+    let time = 0;
+    let fetchCalls = 0;
+    const modules = {};
+    runInNewContext(abrModule, {
+        __modules: modules,
+        performance: { now: () => time },
+        console: { log() {} },
+        fetch() {
+            fetchCalls++;
+            throw new Error('ABR must use the existing media session');
+        },
+    });
+    const exports = {};
+    modules['/abr-engine.mjs']({}, exports);
+    const engine = new exports.ABREngine();
+    engine.setTracks(tracks, activeId);
+    return {
+        engine,
+        advance(ms) { time += ms; },
+        tick(signals = {}) {
+            time += 1_000;
+            return engine.update({ ...healthy, ...signals });
+        },
+        hold(seconds, signals = {}) {
+            for (let i = 0; i < seconds; i++) assert.equal(this.tick(signals), null);
+        },
+        assertNoFetch() { assert.equal(fetchCalls, 0); },
+    };
+}
+
+test('sustained RTP congestion downgrades during warmup', () => {
+    const abr = fixture();
+    abr.advance(5_000);
+    abr.tick();
+    const congestion = { lossPct: 2, rttMs: 250 };
+    abr.hold(2, congestion);
+    const decision = abr.tick(congestion);
+    assert.equal(decision.reason, 'congestion');
+    assert.equal(decision.targetTrackId, 2);
+    assert.equal(abr.engine.currentTrackId, 1);
+    abr.engine.setTracks(tracks, 2);
+    assert.equal(abr.engine.pendingTrackId, null);
+    assert.equal(abr.engine.currentTrackId, 2);
+    assert.ok(abr.engine.upgradeBackoffUntil > 0);
+});
+
+test('brief loss and a stable low-FPS source keep the current layer', () => {
+    const abr = fixture();
+    abr.advance(15_000);
+    abr.hold(1, { lossPct: 6 });
+    abr.hold(5, { sourceFps: 15, fps: 15 });
+    assert.equal(abr.engine.currentTrackId, 1);
+    assert.equal(abr.engine.pendingTrackId, null);
+});
+
+test('sustained decode shortfall can downgrade even when no frame decodes', () => {
+    const abr = fixture();
+    abr.advance(5_000);
+    abr.hold(4, { fps: null });
+    abr.hold(2, { fps: 0 });
+    assert.equal(abr.tick({ fps: 0 }).reason, 'fps_low');
+});
+
+test('a browser capacity estimate speeds up a trial when it covers video and audio headroom', () => {
+    const abr = fixture(2);
+    abr.hold(15, { incomingKbps: 1_000 }); // 1.2 × (800 + 64) = 1036.8 kbps.
+    const decision = abr.tick({ incomingKbps: 1_300 });
+    assert.equal(decision.reason, 'receiver_capacity');
+    assert.equal(decision.targetTrackId, 1);
+    assert.equal(abr.engine.currentTrackId, 2);
+    abr.assertNoFetch();
+});
+
+test('stable playback without a capacity estimate tries a single rung using only media', () => {
+    const abr = fixture(2);
+    abr.hold(29);
+    const decision = abr.tick();
+    assert.equal(decision.reason, 'stable_playback');
+    assert.equal(decision.targetTrackId, 1);
+
+    abr.engine.setTracks(tracks, 1);
+    abr.hold(9, { incomingKbps: 4_000 });
+    assert.ok(abr.engine.upgradeTrial);
+    abr.hold(1, { incomingKbps: 4_000 });
+    assert.equal(abr.engine.upgradeTrial, null);
+    assert.equal(abr.engine.lastDecision, 'upgrade_confirmed');
+    assert.equal(abr.engine.currentTrackId, 1);
+    abr.assertNoFetch();
+});
+
+test('a failed upgrade rolls back and starts a hold before another trial', () => {
+    const abr = fixture(2);
+    abr.hold(14, { incomingKbps: 1_300 });
+    assert.equal(abr.tick({ incomingKbps: 1_300 }).targetTrackId, 1);
+    abr.engine.notifyLayerSwitched(1);
+
+    const stalled = { fps: 0, sourceFps: 0 };
+    abr.hold(6, stalled); // Settle for four ticks, then see two stalled samples.
+    const rollback = abr.tick(stalled);
+    assert.equal(rollback.targetTrackId, 2);
+    assert.equal(rollback.reason, 'upgrade_rollback');
+    abr.engine.notifyLayerSwitched(2);
+    abr.hold(89, { incomingKbps: 4_000 });
+    assert.equal(abr.tick({ incomingKbps: 4_000 }).targetTrackId, 1);
+    abr.assertNoFetch();
+});
+
+test('a confirmed trial with missing stats rolls back by the observation deadline', () => {
+    const abr = fixture(2);
+    abr.hold(29);
+    assert.equal(abr.tick().targetTrackId, 1);
+    abr.engine.notifyLayerSwitched(1);
+    abr.hold(14, { hasVideoSample: false });
+    assert.equal(abr.tick({ hasVideoSample: false }).targetTrackId, 2);
+});
+
+test('a capped or unconfirmed upgrade waits before retrying', () => {
+    for (const capped of [true, false]) {
+        const abr = fixture(2);
+        abr.hold(29);
+        assert.equal(abr.tick().targetTrackId, 1);
+        if (capped) abr.engine.notifyLayerSwitched(2);
+        abr.hold(30, { incomingKbps: 4_000 });
+        assert.equal(abr.engine.currentTrackId, 2);
+        assert.equal(abr.engine.upgradeTrial, null);
+        assert.ok(abr.engine.upgradeBackoffUntil > 0);
+    }
+});
+
+test('settling and missing samples do not accumulate low FPS', () => {
+    const abr = fixture();
+    abr.hold(6, { fps: 10 });
+    abr.hold(1, { fps: 10, hasVideoSample: false });
+    abr.hold(2, { fps: 10 });
+    assert.equal(abr.tick({ fps: 10 }).reason, 'fps_low');
+});
+
+test('reconnect discards old trial state and starts a fresh warmup', () => {
+    const abr = fixture(2);
+    abr.hold(29);
+    assert.equal(abr.tick().targetTrackId, 1);
+    abr.engine.notifyLayerSwitched(1);
+    abr.engine.beginSession();
+    assert.equal(abr.engine.currentTrackId, null);
+    assert.equal(abr.engine.upgradeTrial, null);
+    abr.engine.setTracks(tracks, 2);
+    abr.hold(14, { incomingKbps: 4_000 });
+});
+
+test('manual mode suppresses automatic switches and clears an active trial', () => {
+    const abr = fixture(2);
+    abr.hold(29);
+    assert.equal(abr.tick().targetTrackId, 1);
+    abr.engine.notifyLayerSwitched(1);
+    abr.engine.setAutoMode(false);
+    abr.hold(20, { fps: 5, lossPct: 10 });
+    assert.equal(abr.engine.upgradeTrial, null);
+});
+
+test('an RTT spike with fewer arriving frames can downgrade a lossless transport', () => {
+    const abr = fixture();
+    abr.advance(5_000);
+    abr.tick();
+    const queued = { rttMs: 250, fps: 12, sourceFps: 12 };
+    abr.hold(2, queued);
+    assert.equal(abr.tick(queued).reason, 'congestion');
+});
+
+test('a higher RTT on a replacement ICE pair gets a fresh baseline', () => {
+    const abr = fixture();
+    abr.advance(5_000);
+    abr.tick();
+    abr.hold(4, { candidatePairId: 'candidate-b', rttMs: 250, lossPct: 2 });
+});
