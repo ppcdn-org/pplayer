@@ -2141,23 +2141,42 @@ function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) 
     const open = () => {
         if (generation !== readerGeneration || reader !== activePlaybackPath) return;
         startupMark('pc-connected');
-        // UDP is preferred. Only if the initial UDP pair's measured RTT is
-        // very high (the edge's TCP listener was ~10x lower on a real Fast-4G
-        // path) do we retry this same session over TCP. This happens before
-        // any media is revealed, so it does not produce a second video open.
+        // UDP is preferred, and it is the correct choice on a weak/lossy
+        // link: TCP head-of-line blocking would turn loss into latency
+        // accumulation. TCP is only worth trying when the underlying network
+        // is fast and stable but this particular UDP path measured an
+        // anomalously high RTT (e.g. 375ms UDP vs a 33ms TCP listener on Fast
+        // 4G). The check happens before any media is revealed, so it cannot
+        // produce a second visible open.
         logSelectedCandidatePair(pc).then((selected) => {
             if (generation !== readerGeneration || reader !== activePlaybackPath) return;
             const rttMs = selected ? selected.rttMs : null;
             const protocol = selected ? selected.protocol : '';
             const threshold = clampTcpFallbackRtt(sdkConfig().tcpFallbackRttMs);
-            if (rttMs !== null && rttMs > threshold && protocol === 'udp' &&
+
+            const baseRttMs = (timeSync && Number.isFinite(timeSync.lastSyncRttMs))
+                ? Number(timeSync.lastSyncRttMs) : null;
+            const conn = networkInformation();
+            const effectiveType = conn ? String(conn.effectiveType || '').toLowerCase() : '';
+            const downlinkMbps = conn ? Number(conn.downlink) : NaN;
+            const fastStableNetwork = !isVerySlowNetwork() &&
+                (effectiveType === '' || effectiveType === '4g') &&
+                (!Number.isFinite(downlinkMbps) || downlinkMbps >= 2.5) &&
+                (baseRttMs === null || baseRttMs < 150);
+            const udpAnomalouslySlow = rttMs !== null && rttMs > threshold &&
+                (baseRttMs === null || rttMs > baseRttMs * 3);
+
+            if (udpAnomalouslySlow && protocol === 'udp' && fastStableNetwork &&
                 !reader.forceTcp && !reader.tcpFallbackAttempted &&
                 reader.lastAnswerHasTcp === true &&
                 typeof reader.restartWithTcp === 'function') {
-                console.warn(`[ICE] initial UDP RTT ${rttMs}ms > ${threshold}ms; retrying this session over TCP`);
+                console.warn(`[ICE] initial UDP RTT ${rttMs}ms > ${threshold}ms on a stable network; retrying this session over TCP`);
                 pendingEdgeMediaStream = null;
                 reader.restartWithTcp();
                 return;
+            }
+            if (rttMs !== null && rttMs > threshold && protocol === 'udp') {
+                console.log(`[ICE] UDP RTT ${rttMs}ms is high but the network is weak; staying on UDP`);
             }
             edgeMediaAttachAllowed = true;
             if (pendingEdgeMediaStream) attachEdgeMedia(pendingEdgeMediaStream, generation);
