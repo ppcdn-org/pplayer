@@ -508,7 +508,7 @@ function clampTcpFallbackRtt(value) {
 
 // Legacy TCP-preferred cache. pplayer is UDP-only now; these helpers are kept
 // for compatibility but the reader no longer consults them.
-const TCP_PREFERRED_TTL_MS = 30 * 60 * 1000;
+const TCP_PREFERRED_TTL_MS = 10 * 60 * 1000;
 const TCP_PREFERRED_STORAGE_KEY = 'pplayer.tcpPreferred';
 function whepHost(url) {
     try { return new URL(url).host || ''; } catch (e) { return ''; }
@@ -536,6 +536,34 @@ function markTcpPreferred(host) {
         m[host] = Date.now() + TCP_PREFERRED_TTL_MS;
         localStorage.setItem(TCP_PREFERRED_STORAGE_KEY, JSON.stringify(m));
     } catch (e) { /* best-effort */ }
+}
+
+function clearTcpPreferred(host) {
+    if (!host) return;
+    try {
+        if (typeof localStorage === 'undefined') return;
+        const m = tcpPreferredMap();
+        delete m[host];
+        localStorage.setItem(TCP_PREFERRED_STORAGE_KEY, JSON.stringify(m));
+    } catch (e) { /* best-effort */ }
+}
+
+function clearAllTcpPreferred() {
+    try {
+        if (typeof localStorage === 'undefined') return;
+        localStorage.removeItem(TCP_PREFERRED_STORAGE_KEY);
+    } catch (e) { /* best-effort */ }
+}
+
+// Only fast/stable 4G is allowed to remember/use a TCP preference; weak
+// networks must keep UDP (TCP head-of-line blocking would add latency).
+function fastStableNetworkForTcp() {
+    const conn = networkInformation();
+    const effectiveType = conn ? String(conn.effectiveType || '').toLowerCase() : '';
+    const downlinkMbps = conn ? Number(conn.downlink) : NaN;
+    return !isVerySlowNetwork() &&
+        (effectiveType === '' || effectiveType === '4g') &&
+        (!Number.isFinite(downlinkMbps) || downlinkMbps >= 2.5);
 }
 
 (() => {
@@ -1949,8 +1977,13 @@ function negotiateAndConnect(generation, url, codecType) {
         // transform - and it DOES consume it, so enabling it here is safe. See
         // ppplayer.mjs's encodedInsertableStreams comment.
         insertableStreams: true,
-        // UDP-only: never latch this session onto the edge's TCP listener.
-        forceTcp: false,
+        // Start directly on TCP only when a recent fast-network session found
+        // this edge's UDP path anomalously slow (the preference is short-lived
+        // and cleared on weak networks / TCP failure).
+        forceTcp: fastStableNetworkForTcp() && isTcpPreferred(whepHost(url)),
+        // If the TCP fallback itself fails repeatedly, forget the preference
+        // so the next session starts on UDP again.
+        onTcpFallbackFailed: () => clearTcpPreferred(whepHost(url)),
         // Longer pause between retries on a weak mobile link so retries do
         // not saturate the link and prolong the outage.
         retryPause: (isVerySlowNetwork() || networkAudioOnly) ? 6000 : 2000,
@@ -2156,12 +2189,7 @@ function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) 
 
             const baseRttMs = (timeSync && Number.isFinite(timeSync.lastSyncRttMs))
                 ? Number(timeSync.lastSyncRttMs) : null;
-            const conn = networkInformation();
-            const effectiveType = conn ? String(conn.effectiveType || '').toLowerCase() : '';
-            const downlinkMbps = conn ? Number(conn.downlink) : NaN;
-            const fastStableNetwork = !isVerySlowNetwork() &&
-                (effectiveType === '' || effectiveType === '4g') &&
-                (!Number.isFinite(downlinkMbps) || downlinkMbps >= 2.5) &&
+            const fastStableNetwork = fastStableNetworkForTcp() &&
                 (baseRttMs === null || baseRttMs < 150);
             const udpAnomalouslySlow = rttMs !== null && rttMs > threshold &&
                 (baseRttMs === null || rttMs > baseRttMs * 3);
@@ -2171,6 +2199,10 @@ function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) 
                 reader.lastAnswerHasTcp === true &&
                 typeof reader.restartWithTcp === 'function') {
                 console.warn(`[ICE] initial UDP RTT ${rttMs}ms > ${threshold}ms on a stable network; retrying this session over TCP`);
+                // Remember this edge's bad UDP path for a short TTL so the
+                // next play starts on TCP immediately instead of paying this
+                // slow UDP handshake again.
+                markTcpPreferred(whepHost(reader.conf && reader.conf.url));
                 pendingEdgeMediaStream = null;
                 reader.restartWithTcp();
                 return;
@@ -3111,6 +3143,8 @@ function enterNetworkAudioOnly(reason) {
     if (!reader && !playbackRace && !activePlaybackPath) return;
     networkAudioOnly = true;
     console.warn(`[Recovery] very slow network (${reason}); switching to audio-only`);
+    // Weak networks must use UDP; never start a later play on TCP.
+    clearAllTcpPreferred();
     if (reader) reader.retryPause = 6000;
     if (controlClient && abrEngine && abrEngine.audioTrackId !== null) {
         switchMediaTrack(abrEngine.audioTrackId, 'network_slow');
@@ -3148,6 +3182,11 @@ function bindNetworkChangeListener() {
     if (!conn || typeof conn.addEventListener !== 'function') return;
     conn.addEventListener('change', () => {
         const type = String(conn.effectiveType || 'unknown');
+        if (slowNetworkInitialHeight() === 360) {
+            // Weak/slow link: drop any cached TCP preference so the next
+            // session starts on UDP again.
+            clearAllTcpPreferred();
+        }
         if (isVerySlowNetwork()) {
             enterNetworkAudioOnly(`type=${type}`);
         } else if (networkAudioOnly) {
@@ -4688,18 +4727,20 @@ class MediaMTXWebRTCReader {
     this.offerData = null;
     this.sessionUrl = null;
     this.queuedCandidates = [];
-    // Enabled only by the one-shot connect-time RTT fallback (see
-    // openControlClientWhenConnected / restartWithTcp). Normal sessions are
-    // UDP-preferred and #setAnswer strips the edge's TCP candidates.
-    this.forceTcp = false;
+    // Set by the one-shot connect-time RTT fallback, or by the short-lived
+    // per-edge TCP preference cache so repeat plays skip the slow UDP attempt
+    // entirely. Normal sessions are UDP-preferred and #setAnswer strips the
+    // edge's TCP candidates.
+    this.forceTcp = conf.forceTcp === true;
     // Whether the last answer advertised a TCP candidate; the RTT fallback
     // only switches when the edge actually offers TCP.
     this.lastAnswerHasTcp = false;
     // Consecutive failed attempts on the TCP fallback; after two, revert to UDP.
     this.tcpFailures = 0;
     // At most one connect-time TCP retry per reader, so a failed TCP path
-    // cannot re-trigger the fallback on the following UDP reconnect.
-    this.tcpFallbackAttempted = false;
+    // cannot re-trigger the fallback on the following UDP reconnect. A cached
+    // TCP start counts as already attempted.
+    this.tcpFallbackAttempted = this.forceTcp;
     // Consecutive WHEP 404s; see STREAM_GONE_MAX_404.
     this.notFoundAttempts = 0;
     this.nonAdvertisedCodecs = [];
@@ -4804,6 +4845,9 @@ class MediaMTXWebRTCReader {
           console.warn('[ICE] TCP fallback failed twice; reverting to UDP');
           this.forceTcp = false;
           this.tcpFailures = 0;
+          if (this.conf.onTcpFallbackFailed) {
+            try { this.conf.onTcpFallbackFailed(); } catch (e) { /* ignore */ }
+          }
         }
       }
       const staleSessionUrl = this.sessionUrl;
