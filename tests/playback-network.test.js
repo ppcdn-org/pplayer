@@ -63,7 +63,8 @@ test('TCP retry needs both high UDP RTT and receive capacity on the current sess
     const highRtt = { protocol: 'udp', rttMs: 350, incomingBps: 3_000_000 };
     const reader = {
         lastAnswerHasTcp: true,
-        restartWithTcp() { this.tcpFallbackAttempted = true; },
+        canSwitchTransport() { return true; },
+        restartWithTcp() { this.tcpFallbackAttempted = true; return true; },
     };
     assert.equal(policy.retryStartupOverTcp(reader, { ...highRtt, incomingBps: undefined }), false);
     assert.equal(policy.retryStartupOverTcp(reader, { ...highRtt, incomingBps: 1_000_000 }), false);

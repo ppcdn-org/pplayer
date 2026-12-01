@@ -481,6 +481,10 @@ const TCP_FALLBACK_MIN_INCOMING_BPS = 2_500_000;
 // the existing WHEP session over the edge's TCP listener.
 const MEDIA_RTT_TCP_RECONNECT_MS = 2000;
 const MEDIA_RTT_TCP_CONFIRMATIONS = 2;
+// Cap UDP<->TCP transport flapping. A transport that has actually stayed
+// connected for this long resets the budget for a later network change.
+const MAX_TRANSPORT_SWITCHES = 4;
+const TRANSPORT_STABLE_RESET_MS = 15000;
 const P2P_UNAVAILABLE_TTL_MS = 30000;
 const TOKEN_CACHE_MARGIN_MS = 30000;
 const viewerTokenCache = new Map();
@@ -2119,12 +2123,11 @@ function shouldTryTcp(selected, threshold) {
 function retryStartupOverTcp(reader, selected) {
     const threshold = clampTcpFallbackRtt(sdkConfig().tcpFallbackRttMs);
     if (!shouldTryTcp(selected, threshold) || reader.forceTcp || reader.tcpFallbackAttempted ||
-        reader.lastAnswerHasTcp !== true) return false;
+        reader.lastAnswerHasTcp !== true || !reader.canSwitchTransport()) return false;
 
     console.warn(`[ICE] selected UDP RTT ${Math.round(selected.rttMs)}ms > ${threshold}ms; retrying over TCP`);
     pendingEdgeMediaStream = null;
-    reader.restartWithTcp();
-    return true;
+    return reader.restartWithTcp();
 }
 
 // Early version: ICE just connected, before DTLS. Restarting now avoids
@@ -3550,6 +3553,7 @@ async function updateStats() {
             reader.pc.connectionState === 'connected';
         if (edgeReaderConnected && isVideoActive &&
             !reader.forceTcp && reader.lastAnswerHasTcp === true &&
+            reader.canSwitchTransport() &&
             Number.isFinite(rttMs) && rttMs > MEDIA_RTT_TCP_RECONNECT_MS) {
             mediaRttHighStreak++;
             if (mediaRttHighStreak >= MEDIA_RTT_TCP_CONFIRMATIONS) {
@@ -4734,9 +4738,11 @@ class MediaMTXWebRTCReader {
     // Whether the last answer advertised a TCP candidate; the RTT fallback
     // only switches when the edge actually offers TCP.
     this.lastAnswerHasTcp = false;
-    // Failed attempts on the current TCP session; a failure reverts to UDP.
-    this.tcpFailures = 0;
-    // A failed TCP path cannot re-trigger the fallback on the UDP reconnect.
+    // Bounded UDP<->TCP alternation: even when both transports keep failing,
+    // stop switching after this many changes and keep retrying the last one.
+    this.transportSwitchCount = 0;
+    this.transportStableTimer = null;
+    // A failed TCP path cannot re-trigger the one-shot startup fallback.
     this.tcpFallbackAttempted = false;
     // The ICE-connected early check runs once per reader.
     this.tcpEarlyChecked = false;
@@ -4769,6 +4775,10 @@ class MediaMTXWebRTCReader {
     if (this.restartTimeout !== null) {
       clearTimeout(this.restartTimeout);
       this.restartTimeout = null;
+    }
+    if (this.transportStableTimer !== null) {
+      clearTimeout(this.transportStableTimer);
+      this.transportStableTimer = null;
     }
     this.sessionUrl = null;
     this.offerData = null;
@@ -4838,21 +4848,30 @@ class MediaMTXWebRTCReader {
     if (this.state === 'running') {
       // Alternate transports when a session cannot connect: UDP failure ->
       // TCP (when the edge advertises a TCP listener), TCP failure -> UDP.
-      // This is deliberately not one-shot in either direction: whichever
-      // transport is blocked can be abandoned for the other on the next
-      // reconnect. A successful connection resets tcpFailures (#onConnectionState).
+      // Bounded by MAX_TRANSPORT_SWITCHES so two dead transports cannot flap
+      // forever; after the budget, keep retrying the current one. A transport
+      // that stays connected for TRANSPORT_STABLE_RESET_MS clears the budget.
+      if (this.transportStableTimer !== null) {
+        clearTimeout(this.transportStableTimer);
+        this.transportStableTimer = null;
+      }
       if (this.forceTcp) {
-        this.tcpFailures++;
-        if (this.tcpFailures >= 1) {
-          console.warn('[ICE] TCP session failed to connect; reverting to UDP');
+        if (this.canSwitchTransport()) {
+          this.transportSwitchCount++;
           this.forceTcp = false;
-          this.tcpFailures = 0;
+          console.warn('[ICE] TCP session failed to connect; reverting to UDP');
+        } else {
+          console.warn('[ICE] transport switch limit reached; retrying TCP');
         }
       } else if (this.lastAnswerHasTcp === true) {
-        console.warn('[ICE] UDP session failed to connect; retrying over TCP');
-        this.forceTcp = true;
-        this.tcpFallbackAttempted = true;
-        this.tcpFailures = 0;
+        if (this.canSwitchTransport()) {
+          this.transportSwitchCount++;
+          this.forceTcp = true;
+          this.tcpFallbackAttempted = true;
+          console.warn('[ICE] UDP session failed to connect; retrying over TCP');
+        } else {
+          console.warn('[ICE] transport switch limit reached; retrying UDP');
+        }
       }
       const staleSessionUrl = this.sessionUrl;
       if (this.pc !== null) {
@@ -5104,17 +5123,31 @@ class MediaMTXWebRTCReader {
     return this.pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp }));
   }
 
+  canSwitchTransport() {
+    return this.transportSwitchCount < MAX_TRANSPORT_SWITCHES;
+  }
+
   // One-shot fallback: either the initial UDP pair measured a very high RTT,
   // or a connected session's media RTT crossed the mid-session threshold.
   // Re-negotiate this same WHEP session over the edge's TCP listener. It
   // closes the current PC and reuses this reader, so a mid-session call is a
   // brief reconnect of the existing player, not a second video open. The RTT
   // threshold is checked by the caller; this method just performs the switch.
+  // Returns false when the switch was not made (already TCP, no TCP on the
+  // edge, or the bounded transport-switch budget is exhausted).
   restartWithTcp() {
-    if (this.state === 'closed' || this.forceTcp || this.lastAnswerHasTcp !== true) return;
+    if (this.state === 'closed' || this.forceTcp || this.lastAnswerHasTcp !== true) return false;
+    if (!this.canSwitchTransport()) {
+      console.warn('[ICE] transport switch limit reached; staying on UDP');
+      return false;
+    }
+    this.transportSwitchCount++;
     this.forceTcp = true;
-    this.tcpFailures = 0;
     this.tcpFallbackAttempted = true;
+    if (this.transportStableTimer !== null) {
+      clearTimeout(this.transportStableTimer);
+      this.transportStableTimer = null;
+    }
     console.warn('[ICE] re-negotiating this WHEP session over TCP');
     const staleSessionUrl = this.sessionUrl;
     if (this.pc !== null) {
@@ -5139,6 +5172,7 @@ class MediaMTXWebRTCReader {
       this.state = 'running';
       this.#start();
     }, 0);
+    return true;
   }
 
   #onLocalCandidate(evt) {
@@ -5167,7 +5201,18 @@ class MediaMTXWebRTCReader {
   #onConnectionState() {
     if (this.state !== 'running') return;
     if (this.pc.connectionState === 'connected') {
-      this.tcpFailures = 0;
+      // Only a connection that stays up resets the transport-switch budget;
+      // connect/fail flapping must not re-enable an unbounded UDP/TCP loop.
+      if (this.transportStableTimer !== null) {
+        clearTimeout(this.transportStableTimer);
+      }
+      this.transportStableTimer = window.setTimeout(() => {
+        this.transportStableTimer = null;
+        if (this.state === 'running' && this.pc &&
+            this.pc.connectionState === 'connected') {
+          this.transportSwitchCount = 0;
+        }
+      }, TRANSPORT_STABLE_RESET_MS);
     }
     if (this.pc.connectionState === 'failed' || this.pc.connectionState === 'closed') {
       this.#handleError('peer connection closed');
