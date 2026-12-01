@@ -5156,6 +5156,10 @@ const ABR_CFG = {
     // link whose measured RTT is already this high: the switch itself and the
     // larger keyframes will only add latency and stalls.
     RTT_UPGRADE_BLOCK_MS: 800,
+    // A high RTT sample also latches upgrades off briefly, so a switch that
+    // was already pending cannot slip an upgrade in on the first low sample
+    // while the stat panel still shows the high media RTT.
+    RTT_UPGRADE_LATCH_MS: 5000,
     FPS_LOW_RATIO: 0.75,
     SOURCE_FPS_MIN: 10,
     // Receiving video bytes but decoding no frames at all is a hard decode
@@ -5226,6 +5230,7 @@ class ABREngine {
         this.stableSince = null;
         this.audioOnlyAuto = false;
         this.audioHealthySince = null;
+        this.rttBlockedUntil = 0;
         this.lastDecision = 'idle';
         this.lastReason = '';
         this.resetCounters();
@@ -5479,7 +5484,8 @@ class ABREngine {
         const rttStable = this.rttStable(s.rttMs);
         this.observeRTT(s.rttMs);
         const lowest = this.videoTrackIds[0];
-        if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS) {
+        if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS ||
+            now < this.rttBlockedUntil) {
             this.audioHealthySince = null;
             this.lastDecision = 'audio_rtt_wait';
             return null;
@@ -5509,6 +5515,15 @@ class ABREngine {
     // updateStats calls this once per second.
     update(s) {
         const now = abrNow();
+        // Latch on every high media-RTT sample, including ticks that return
+        // early for a pending/settling switch: the stat panel is showing the
+        // high value, so no upgrade may start until it has been low again.
+        const currentRttMs = Number(s.rttMs) || 0;
+        if (currentRttMs > ABR_CFG.RTT_UPGRADE_BLOCK_MS) {
+            this.rttBlockedUntil = Math.max(
+                this.rttBlockedUntil,
+                now + ABR_CFG.RTT_UPGRADE_LATCH_MS);
+        }
         if (this.pendingTrackId !== null) {
             if (now - this.pendingSince < ABR_CFG.PENDING_TIMEOUT_MS) {
                 this.lastDecision = 'pending';
@@ -5612,7 +5627,8 @@ class ABREngine {
         if (this.upgradeTrial) {
             // An upgrade trial on a link that is already this slow cannot be
             // confirmed; return to the exact pre-trial layer and back off.
-            if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS) {
+            if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS ||
+                now < this.rttBlockedUntil) {
                 const previous = this.upgradeTrial.from;
                 this.backOffUpgrade(now);
                 return this.issueSwitch(previous, 'upgrade_rollback', now);
@@ -5655,7 +5671,8 @@ class ABREngine {
         // No quality upgrade while the media path is already this slow. Reset
         // the stability clock so the link must be under the limit for the
         // normal observation period after RTT recovers.
-        if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS) {
+        if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS ||
+            now < this.rttBlockedUntil) {
             this.stableSince = null;
             this.lastDecision = 'rtt_hold';
             this.lastReason = 'rtt_high';
