@@ -261,6 +261,19 @@ test('a hard decode stall counts as bad media and reaches audio-only', () => {
     assert.equal(audioDecision.targetTrackId, 9);
 });
 
+test('a layer switch in flight is not treated as a decode stall', () => {
+    const abr = fixture(2);
+    abr.advance(5_000);
+    abr.tick();
+    abr.engine.notifyLayerSwitched(1);
+    const rendering = { fps: 0, sourceFps: 0, layerSwitchRendering: true };
+    abr.hold(5, rendering);
+    abr.hold(5, rendering);
+    assert.equal(abr.engine.lastDecision, 'switch_rendering');
+    assert.equal(abr.engine.badMediaStreak, 0);
+    assert.equal(abr.engine.pendingTrackId, null);
+});
+
 test('even the lowest video layer parks on audio under sustained severe loss', () => {
     const abr = parkOnAudio();
     assert.equal(abr.engine.currentTrackId, 9);

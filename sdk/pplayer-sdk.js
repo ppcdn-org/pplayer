@@ -953,6 +953,12 @@ let audioOnlyCover = null;
 // Set when SELECT_LAYER is issued; the next video resize reports how long the
 // actual media switch took, which is the part users perceive as "slow".
 let lastLayerSwitchAt = 0;
+// A server LAYER_SWITCHED ack is not the same as the new layer actually being
+// on screen. Until the target dimensions render (or this timeout), ABR and
+// StallWatchdog must treat the switch as in progress - not as a decode stall -
+// or a slow-but-successful switch cascades into another switch/audio-only.
+let pendingLayerRender = null; // { width, height, since }
+const LAYER_RENDER_TIMEOUT_MS = 12000;
 // Which codec path (see insertCodecTypeSegment above) the active session is
 // using - drives the status display and tells attachSeiTimestampReader
 // which NAL framing to parse (see sei-timestamp.js).
@@ -1360,6 +1366,8 @@ function switchMediaTrack(trackId, reason) {
         // Capture before the server pauses the video track and the element is
         // paused, while the last frame is still available.
         captureAudioOnlyCover();
+        pendingLayerRender = null;
+        restoreLayerRenderBuffer();
         if (abrEngine.videoTrackIds.includes(abrEngine.currentTrackId)) lastVideoTrackId = abrEngine.currentTrackId;
         // Only an ABR-chosen audio-only tier may be auto-resumed; a manual
         // audio pick or a user-paused video must stay where the user put it.
@@ -1523,6 +1531,11 @@ video.addEventListener('resize', () => {
         ? ` (${Math.round(performance.now() - lastLayerSwitchAt)}ms after layer switch)`
         : '';
     lastLayerSwitchAt = 0;
+    if (pendingLayerRender &&
+        w === pendingLayerRender.width && h === pendingLayerRender.height) {
+        pendingLayerRender = null;
+        restoreLayerRenderBuffer();
+    }
     const msg = `[Video] Resolution Changed: ${w}x${h}${elapsed}`;
     console.log(`%c${msg}`, 'background: #222; color: #bada55; font-size: 16px; padding: 4px; border-radius: 4px;');
     // showToast(msg);
@@ -2942,6 +2955,8 @@ function initControlClient(whepUrl, sessionId) {
             
             // Pause video on audio-only to save bandwidth
             if (id === abrEngine.audioTrackId) {
+                pendingLayerRender = null;
+                restoreLayerRenderBuffer();
                 pauseVideoForAudioOnly();
             } else if (isNowVideo) {
                 // Measure how long the media switch itself takes, and nudge the
@@ -2951,6 +2966,19 @@ function initControlClient(whepUrl, sessionId) {
                 // The new layer gets its own zero-FPS window; the old layer's
                 // stall must not immediately restart the stream after a switch.
                 stallWatchdog.resetStreak();
+                const targetW = Number(currentTrack && currentTrack.width) || 0;
+                const targetH = Number(currentTrack && currentTrack.height) || 0;
+                if (targetW > 0 && targetH > 0 &&
+                    (video.videoWidth !== targetW || video.videoHeight !== targetH)) {
+                    pendingLayerRender = {
+                        width: targetW,
+                        height: targetH,
+                        since: performance.now(),
+                    };
+                } else {
+                    pendingLayerRender = null;
+                    restoreLayerRenderBuffer();
+                }
                 forceLayerRender(id);
             }
             
@@ -3073,6 +3101,19 @@ function resumeVideoFromAudioOnly() {
 // late frames are discarded and the new keyframe is rendered as soon as it
 // arrives, then restore the configured buffer.
 let layerSwitchNudgeTimer = null;
+let layerSwitchNudgePC = null;
+
+function restoreLayerRenderBuffer() {
+    if (layerSwitchNudgeTimer) {
+        clearTimeout(layerSwitchNudgeTimer);
+        layerSwitchNudgeTimer = null;
+    }
+    const pc = layerSwitchNudgePC;
+    layerSwitchNudgePC = null;
+    if (!pc) return;
+    try { applyPlayoutBuffer(pc, bufferMs); } catch (e) { /* pc may be closing */ }
+}
+
 function forceLayerRender(trackId) {
     const pc = (activePlaybackPath && activePlaybackPath.pc) || (reader && reader.pc);
     if (!pc || typeof pc.getReceivers !== 'function') return;
@@ -3102,10 +3143,11 @@ function forceLayerRender(trackId) {
     console.log(`[ABR] Layer switch nudge: playout buffer -> 0 for ` +
         `${targetW}x${targetH} (was ${video.videoWidth}x${video.videoHeight})`);
     if (layerSwitchNudgeTimer) clearTimeout(layerSwitchNudgeTimer);
-    layerSwitchNudgeTimer = setTimeout(() => {
-        layerSwitchNudgeTimer = null;
-        try { applyPlayoutBuffer(pc, bufferMs); } catch (e) { /* ignore */ }
-    }, 3000);
+    layerSwitchNudgePC = pc;
+    // Keep the late old-layer frames discarded until the new layer actually
+    // renders (resize handler), not just for a fixed 3s: the log shows switches
+    // that took tens of seconds, long after a short nudge expired.
+    layerSwitchNudgeTimer = setTimeout(restoreLayerRenderBuffer, LAYER_RENDER_TIMEOUT_MS);
 }
 
 function updateLayerSelectUI(tracks, activeId) {
@@ -3211,6 +3253,8 @@ function stopStream() {
     }
     video.srcObject = null;
     clearAudioOnlyCover();
+    pendingLayerRender = null;
+    restoreLayerRenderBuffer();
     catchUpController.reset();
     stallWatchdog.reset();
     lagTracker.reset();
@@ -3405,6 +3449,17 @@ async function updateStats() {
         // without being a stall.
         const isVideoActive = !videoPaused &&
             !(abrEngine && abrEngine.currentTrackId === abrEngine.audioTrackId);
+        // Until the selected layer's dimensions are actually rendered, this is
+        // a switch in progress, not a decode stall. A server ack plus a slow
+        // keyframe must not become another downgrade/audio-only decision.
+        const renderNow = performance.now();
+        if (pendingLayerRender &&
+            renderNow - pendingLayerRender.since >= LAYER_RENDER_TIMEOUT_MS) {
+            pendingLayerRender = null;
+            restoreLayerRenderBuffer();
+        }
+        const layerSwitchRendering = pendingLayerRender !== null;
+        const videoActiveForAbr = isVideoActive && !layerSwitchRendering;
         // The stall watchdog only starts after the first video frame has been
         // decoded. The edge-primary model selects edge on WHEP connection,
         // before any frame arrives, so fps=0 during the cold-start window is
@@ -3423,8 +3478,8 @@ async function updateStats() {
             }
         }
         if (firstFrameDecoded) {
-            trackClientFpsForReport(fps, sourceFps, isVideoActive);
-            stallWatchdog.update(videoKbps, fps, isVideoActive);
+            trackClientFpsForReport(fps, sourceFps, videoActiveForAbr);
+            stallWatchdog.update(videoKbps, fps, videoActiveForAbr);
         }
 
         // currentRoundTripTime is in seconds, and this is the MEDIA path: the
@@ -3476,6 +3531,7 @@ async function updateStats() {
                 rttMs: rttMs ?? 0,
                 candidatePairId: networkStats?.id ?? null,
                 isVideoActive,
+                layerSwitchRendering,
             });
             if (abrDecision && abrDecision.targetTrackId !== undefined &&
                 abrDecision.targetTrackId !== null &&
@@ -5480,6 +5536,15 @@ class ABREngine {
             this.resetCounters();
         }
         if (now - this.layerSettledAt < ABR_CFG.LAYER_SETTLE_MS) return null;
+
+        // The selected layer is still waiting for its first frame. Counting
+        // that as bad media is what made a slow but successful switch cascade
+        // into another switch and then audio-only.
+        if (s.layerSwitchRendering) {
+            this.lastDecision = 'switch_rendering';
+            this.badMediaStreak = 0;
+            return null;
+        }
 
         // Audio-only is the tier below the lowest video layer. Only recover
         // when ABR itself parked there; a user-paused video also looks like
