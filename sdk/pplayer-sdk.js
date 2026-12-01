@@ -5292,6 +5292,11 @@ const ABR_CFG = {
     SOURCE_FPS_MIN: 24,
     FPS_LOW_RATIO: 0.75,
     FPS_LOW_CONFIRMATIONS: 3,
+    // Ignore decoded-FPS dips right after a layer switch (keyframe/backlog
+    // settle) and during/just after a bandwidth probe, which itself briefly
+    // competes with media on a slow link.
+    FPS_LOW_SETTLE_MS: 5000,
+    FPS_LOW_PROBE_GRACE_MS: 3000,
 
     // A switch is made only after this many consecutive probe samples agree
     // on the same target rung. Severe downgrades (2+ rungs below the current
@@ -5310,7 +5315,7 @@ const ABR_CFG = {
     // bandwidth and competes with the target layer's keyframe. Below this
     // measured rate, use a smaller/shorter probe, probe less often, and pause
     // probing briefly after every layer switch.
-    LOW_BANDWIDTH_KBPS: 400,
+    LOW_BANDWIDTH_KBPS: 800,
     LOW_BANDWIDTH_PROBE_INTERVAL_MS: 30000,
     LOW_BANDWIDTH_PROBE_BYTES: 48 * 1024,
     LOW_BANDWIDTH_PROBE_TIMEOUT_MS: 3000,
@@ -5960,7 +5965,15 @@ class ABREngine {
         // down and damp re-upgrades that would just fail again.
         const sourceFps = Number(s.sourceFps) || 0;
         const fps = Number(s.fps) || 0;
-        const lowFpsNow = sourceFps >= ABR_CFG.SOURCE_FPS_MIN && fps > 0 &&
+        // A switch or a probe briefly starves the decoder; those dips are not
+        // evidence that the layer itself is unplayable (manual 720p on the
+        // same Slow-4G link is smooth once probing stops).
+        const layerSettling = this.layerSettledAt > 0 &&
+            now - this.layerSettledAt < ABR_CFG.FPS_LOW_SETTLE_MS;
+        const probeRecent = this.probeInFlight ||
+            (this.lastProbeOkAt > 0 && now - this.lastProbeOkAt < ABR_CFG.FPS_LOW_PROBE_GRACE_MS);
+        const lowFpsNow = !layerSettling && !probeRecent &&
+            sourceFps >= ABR_CFG.SOURCE_FPS_MIN && fps > 0 &&
             fps < sourceFps * ABR_CFG.FPS_LOW_RATIO;
         this.fpsLowStreak = lowFpsNow ? this.fpsLowStreak + 1 : 0;
         const fpsLow = this.fpsLowStreak >= ABR_CFG.FPS_LOW_CONFIRMATIONS;
