@@ -958,7 +958,7 @@ let lastLayerSwitchAt = 0;
 // StallWatchdog must treat the switch as in progress - not as a decode stall -
 // or a slow-but-successful switch cascades into another switch/audio-only.
 let pendingLayerRender = null; // { width, height, since }
-const LAYER_RENDER_TIMEOUT_MS = 12000;
+const LAYER_RENDER_TIMEOUT_MS = 30000;
 // Which codec path (see insertCodecTypeSegment above) the active session is
 // using - drives the status display and tells attachSeiTimestampReader
 // which NAL framing to parse (see sei-timestamp.js).
@@ -1535,6 +1535,16 @@ video.addEventListener('resize', () => {
         w === pendingLayerRender.width && h === pendingLayerRender.height) {
         pendingLayerRender = null;
         restoreLayerRenderBuffer();
+    }
+    const currentTrack = abrEngine && abrEngine.trackRegistry
+        ? abrEngine.trackRegistry[abrEngine.currentTrackId] : null;
+    const currentW = Number(currentTrack && currentTrack.width) || 0;
+    const currentH = Number(currentTrack && currentTrack.height) || 0;
+    if (currentW > 0 && currentH > 0 && w === currentW && h === currentH) {
+        // The selected layer is on screen now. Give it a full settle window
+        // instead of judging it on zero/degraded frames observed while the
+        // switch itself was still waiting for its keyframe.
+        abrEngine.notifyLayerRendered();
     }
     const msg = `[Video] Resolution Changed: ${w}x${h}${elapsed}`;
     console.log(`%c${msg}`, 'background: #222; color: #bada55; font-size: 16px; padding: 4px; border-radius: 4px;');
@@ -5370,6 +5380,22 @@ class ABREngine {
         this.arrivalFps = 0;
         this.stableSince = null;
         this.audioHealthySince = null;
+        this.resetCounters();
+    }
+
+    // The target layer's first frame is the real completion of a switch; the
+    // server ack can precede it by tens of seconds. Restart the settle and
+    // observation windows here so the newly rendered layer is not judged on
+    // samples taken while it was still missing.
+    notifyLayerRendered() {
+        const now = abrNow();
+        this.layerSettledAt = now;
+        this.arrivalFps = 0;
+        this.stableSince = null;
+        this.audioHealthySince = null;
+        if (this.upgradeTrial && this.upgradeTrial.confirmedAt !== null) {
+            this.upgradeTrial.confirmedAt = now;
+        }
         this.resetCounters();
     }
 

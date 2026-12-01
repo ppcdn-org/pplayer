@@ -261,6 +261,18 @@ test('a hard decode stall counts as bad media and reaches audio-only', () => {
     assert.equal(audioDecision.targetTrackId, 9);
 });
 
+test('a rendered layer restarts settle before decode-stall decisions', () => {
+    const abr = fixture(1);
+    abr.advance(5_000);
+    abr.tick();
+    const stalled = { fps: 0, sourceFps: 0 };
+    abr.hold(2, stalled);
+    abr.engine.notifyLayerRendered();
+    abr.hold(4, stalled);
+    abr.hold(2, stalled);
+    assert.equal(abr.tick(stalled).reason, 'decode_stall');
+});
+
 test('a layer switch in flight is not treated as a decode stall', () => {
     const abr = fixture(2);
     abr.advance(5_000);
