@@ -691,8 +691,29 @@ catchUpController.setEnabled(CATCHUP_ENABLED);
 // in a stuck state (see the 2026-09-16 incident notes), which no amount of
 // front-end buffering/catch-up tuning fixes since no decodable frame is
 // ever arriving in the first place.
+let abrDowngradeAt = 0;
+// If auto audio-only itself receives no audio, the session really is stuck
+// (the old StallWatchdog restart scenario); restart instead of leaving a
+// silent snapshot on screen forever.
+let audioOnlyZeroKbpsTicks = 0;
+
 const stallWatchdog = new StallWatchdog({
     onStall: () => {
+        // A stall right after ABR deliberately stepped down is a weak link,
+        // not necessarily a stuck session: park on audio instead of tearing
+        // down and renegotiating (which reset ABR back to the top layer and
+        // repeated the cycle). A genuine stuck session with no ABR activity
+        // still gets the restart below.
+        const recentAbrDowngrade = performance.now() - abrDowngradeAt < 20000;
+        if (abrEngine.isAutoMode && abrEngine.audioTrackId !== null &&
+            abrEngine.currentTrackId !== abrEngine.audioTrackId &&
+            (recentAbrDowngrade || abrEngine.badMediaStreak > 0)) {
+            console.warn('[Watchdog] Video stalled after ABR downgrade - switching to audio-only');
+            showToast('Weak network, switching to audio...');
+            stallWatchdog.reset();
+            switchMediaTrack(abrEngine.audioTrackId, ABR_REASON_AUTO_BANDWIDTH);
+            return;
+        }
         console.warn('[Watchdog] Video stalled (receiving data, 0 fps) - restarting stream');
         showToast('Stream stalled, reconnecting...');
         startStream(lastStartManual);
@@ -2927,6 +2948,9 @@ function initControlClient(whepUrl, sessionId) {
                 // jitter buffer so the new keyframe is not stuck behind the old
                 // layer's late frames.
                 lastLayerSwitchAt = performance.now();
+                // The new layer gets its own zero-FPS window; the old layer's
+                // stall must not immediately restart the stream after a switch.
+                stallWatchdog.resetStreak();
                 forceLayerRender(id);
             }
             
@@ -3354,6 +3378,25 @@ async function updateStats() {
             lastStats.audioPacketsReceived = audioStats.packetsReceived || 0;
         }
 
+        // Auto audio-only has no video for StallWatchdog to watch. If Opus
+        // also stops arriving, the whole session is stuck, not just the video
+        // layer, so use the same full-restart recovery.
+        const autoAudioOnly = abrEngine.isAutoMode && abrEngine.audioOnlyAuto &&
+            abrEngine.currentTrackId === abrEngine.audioTrackId;
+        if (autoAudioOnly) {
+            if (audioKbps > 0) {
+                audioOnlyZeroKbpsTicks = 0;
+            } else if (++audioOnlyZeroKbpsTicks >= 8) {
+                audioOnlyZeroKbpsTicks = 0;
+                console.warn('[Watchdog] Audio-only stream has no audio data - restarting');
+                showToast('Stream stalled, reconnecting...');
+                startStream(lastStartManual);
+                return;
+            }
+        } else {
+            audioOnlyZeroKbpsTicks = 0;
+        }
+
         lastStats.timestamp = now;
 
         // Video is expected to actually be decoding right now only when
@@ -3442,6 +3485,9 @@ async function updateStats() {
                 const targetAudio = abrDecision.targetTrackId === abrEngine.audioTrackId;
                 const onAudioOnly = abrEngine.currentTrackId === abrEngine.audioTrackId;
                 if (!videoPaused || targetAudio || onAudioOnly) {
+                    if (abrDecision.decision === 'downgrade') {
+                        abrDowngradeAt = performance.now();
+                    }
                     switchMediaTrack(abrDecision.targetTrackId, ABR_REASON_AUTO_BANDWIDTH);
                 }
             }
@@ -5052,6 +5098,10 @@ const ABR_CFG = {
     RTT_WINDOW_SAMPLES: 10,
     FPS_LOW_RATIO: 0.75,
     SOURCE_FPS_MIN: 10,
+    // Receiving video bytes but decoding no frames at all is a hard decode
+    // stall (same threshold as StallWatchdog). It must count as bad media, or
+    // ABR holds while the watchdog tears the whole session down.
+    STALL_VIDEO_KBPS_MIN: 20,
     BAD_MEDIA_CONFIRMATIONS: 3,
     GOOD_MEDIA_CONFIRMATIONS: 5,
     UPGRADE_WITH_ESTIMATE_MS: 10000,
@@ -5451,9 +5501,17 @@ class ABREngine {
                 Number.isFinite(s.sourceFps) && s.sourceFps < this.arrivalFps * ABR_CFG.FPS_LOW_RATIO;
             const networkBad = s.lossPct >= ABR_CFG.LOSS_SEVERE_PCT ||
                 (congested && (s.lossPct >= ABR_CFG.LOSS_DOWNGRADE_PCT || arrivalsLow));
-            const mediaBad = fpsLow || networkBad || (this.upgradeTrial !== null && s.fps === 0);
+            // No decoded frame while the video stream is still arriving is
+            // not "low FPS": sourceFps is 0 too, so fpsLow cannot see it. It
+            // is a hard decode stall - exactly when audio-only should be
+            // reached instead of letting StallWatchdog restart the session.
+            const stalled = s.fps === 0 && s.hasVideoSample &&
+                (Number(s.videoKbps) || 0) >= ABR_CFG.STALL_VIDEO_KBPS_MIN;
+            const mediaBad = fpsLow || networkBad || stalled ||
+                (this.upgradeTrial !== null && s.fps === 0);
             this.badMediaStreak = mediaBad ? this.badMediaStreak + 1 : 0;
             if (fpsLow) downgradeReason = 'fps_low';
+            else if (stalled) downgradeReason = 'decode_stall';
 
             const healthy = s.fps > 0 && !mediaBad && rttStable && s.lossPct <= ABR_CFG.LOSS_UPGRADE_PCT;
             if (healthy) {
@@ -7845,6 +7903,14 @@ class StallWatchdog {
             this.cooldownRemaining = COOLDOWN_SECONDS;
             if (this.onStall) this.onStall();
         }
+    }
+
+    // A layer switch gets a fresh zero-FPS window: the old layer's stall
+    // must not restart the session the instant the new layer is selected.
+    // Keep the cooldown - that is what prevents a stuck session from
+    // restart-looping.
+    resetStreak() {
+        this.zeroFpsStreak = 0;
     }
 
     reset() {

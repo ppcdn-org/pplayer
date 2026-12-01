@@ -244,6 +244,23 @@ function parkOnAudio() {
     return abr;
 }
 
+test('a hard decode stall counts as bad media and reaches audio-only', () => {
+    const abr = fixture(1);
+    abr.advance(5_000);
+    abr.tick();
+    const stalled = { fps: 0, sourceFps: 0 };
+    abr.hold(2, stalled);
+    const stepDown = abr.tick(stalled);
+    assert.equal(stepDown.reason, 'decode_stall');
+    assert.equal(stepDown.targetTrackId, 2);
+    abr.engine.notifyLayerSwitched(2);
+    abr.hold(4, stalled);
+    abr.hold(2, stalled);
+    const audioDecision = abr.tick(stalled);
+    assert.equal(audioDecision.reason, 'audio_only');
+    assert.equal(audioDecision.targetTrackId, 9);
+});
+
 test('even the lowest video layer parks on audio under sustained severe loss', () => {
     const abr = parkOnAudio();
     assert.equal(abr.engine.currentTrackId, 9);
