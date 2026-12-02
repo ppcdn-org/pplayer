@@ -1472,6 +1472,8 @@ window.addEventListener('pagehide', () => stopPlaySession('client_stopped', { be
 // The player chooses a layer from its WebRTC receive stats. ppmmx applies
 // the choice through SELECT_LAYER at a keyframe boundary.
 const abrEngine = new ABREngine();
+let playbackVisibilityRevision = 0;
+abrEngine.setPageHidden(document.hidden);
 
 // Low battery is a ceiling, not a pause: keep video playing, just never above
 // 720p. (The Battery Status API is unavailable on some browsers, e.g. iOS
@@ -1757,6 +1759,8 @@ video.addEventListener('pause', () => {
 // Keep the shared media element playing so audio continues in the background.
 // Hidden time should not count as a visible video stall.
 document.addEventListener('visibilitychange', () => {
+    playbackVisibilityRevision++;
+    abrEngine.setPageHidden(document.hidden);
     if (!document.hidden) return;
     lagTracker.cancelStall();
     clearHeavyLagTimer();
@@ -3509,8 +3513,9 @@ async function updateStats() {
         // arriving late), so refresh rather than reading once at connect.
         negotiatedCodecs = readNegotiatedCodecs(pc);
 
+        const visibilityRevision = playbackVisibilityRevision;
         const stats = await pc.getStats();
-        if (pc !== playbackPeer()) return;
+        if (pc !== playbackPeer() || visibilityRevision !== playbackVisibilityRevision) return;
         const now = Date.now();
         const deltaTime = (now - lastStats.timestamp) / 1000;
         if (deltaTime <= 0) return;
@@ -3669,6 +3674,8 @@ async function updateStats() {
             audioOnlyZeroKbpsTicks = 0;
         }
 
+        const sameVisibilityInterval = lastStats.visibilityRevision === visibilityRevision;
+        lastStats.visibilityRevision = visibilityRevision;
         lastStats.timestamp = now;
 
         // Video is expected to actually be decoding right now only when
@@ -3767,23 +3774,30 @@ async function updateStats() {
         } else {
             mediaRttHighStreak = 0;
         }
-        if (abrEngine && typeof abrEngine.update === 'function' && controlClient &&
-            activePlaybackPathName === 'edge' &&
-            controlClient.ws && controlClient.ws.readyState === WebSocket.OPEN) {
-            const abrDecision = abrEngine.update({
-                videoKbps,
-                audioKbps,
-                incomingKbps,
-                fps: abrFps,
-                sourceFps,
-                lossPct: videoLossPct,
-                audioLossPct,
-                hasVideoSample,
-                rttMs: rttMs ?? 0,
-                candidatePairId: networkStats?.id ?? null,
-                isVideoActive,
-                layerSwitchRendering,
-            });
+        const abrSample = {
+            videoKbps,
+            audioKbps,
+            incomingKbps,
+            fps: abrFps,
+            statsFps: Number.isFinite(videoStats?.framesPerSecond)
+                ? videoStats.framesPerSecond : null,
+            sourceFps,
+            sampleSeconds: deltaTime,
+            lossPct: videoLossPct,
+            audioLossPct,
+            hasVideoSample,
+            rttMs: rttMs ?? 0,
+            candidatePairId: networkStats?.id ?? null,
+            isVideoActive,
+            layerSwitchRendering,
+        };
+        const abrPhase = !sameVisibilityInterval ? 'visibility_boundary' :
+            document.hidden ? 'page_hidden' :
+            activePlaybackPathName !== 'edge' ? 'non_edge_path' :
+            !controlClient?.ws || controlClient.ws.readyState !== WebSocket.OPEN
+                ? 'control_disconnected' : 'evaluated';
+        if (abrPhase === 'evaluated') {
+            const abrDecision = abrEngine.update(abrSample);
             if (abrDecision && abrDecision.targetTrackId !== undefined &&
                 abrDecision.targetTrackId !== null &&
                 abrEngine.isAutoMode) {
@@ -3799,7 +3813,6 @@ async function updateStats() {
                 }
             }
         }
-
         // --- 渲染 UI ---
         let html = '';
 
@@ -3893,16 +3906,6 @@ async function updateStats() {
                     title: 'Media-path RTT: the selected WebRTC candidate pair\'s round-trip (viewer <-> edge node, or <-> publisher over P2P). Not the ppcenter clock-sync RTT (TimeSync), which is a different, smaller number.',
                 },
                 'P2P Delay': p2pLabel + (catchUpController.catchingUp ? ' (catching up)' : ''),
-                'Available Incoming Bitrate': {
-                    text: incomingKbps > 0 ? `${incomingKbps.toFixed(0)} kbps` : '—',
-                    title: 'Optional receive bandwidth estimate from the selected WebRTC candidate pair.',
-                },
-                'ABR': {
-                    text: abrEngine
-                        ? `${abrEngine.isAutoMode ? 'auto' : 'manual'}${abrEngine.lastDecision ? ` (${abrEngine.lastDecision}${abrEngine.lastReason ? ':' + abrEngine.lastReason : ''})` : ''}`
-                        : '-',
-                    title: 'Client-side ABR state and last decision from abr-engine.mjs.',
-                }
             };
             html += renderStatGroup('Network', netRows);
         }
@@ -5523,6 +5526,11 @@ const ABR_CFG = {
     STALL_VIDEO_KBPS_MIN: 20,
     BAD_MEDIA_CONFIRMATIONS: 3,
     GOOD_MEDIA_CONFIRMATIONS: 5,
+    // The browser's framesPerSecond is the decoded FPS shown in Stats.
+    // Compare it with a short average of the source's received-frame rate.
+    UPGRADE_FPS_TOLERANCE: 2,
+    SOURCE_FPS_WINDOW_SECONDS: 5,
+    UPGRADE_SOFT_MISS_TOLERANCE: 1,
     UPGRADE_WITH_ESTIMATE_MS: 10000,
     UPGRADE_STABLE_MS: 25000,
     UPGRADE_TRIAL_MIN_MS: 10000,
@@ -5569,6 +5577,7 @@ class ABREngine {
         // 0 = unlimited; set from the Battery Status API (e.g. 720 on low
         // battery) and intentionally preserved across reset().
         this.maxLayerHeight = 0;
+        this.hiddenSince = null;
 
         this.reset();
     }
@@ -5597,6 +5606,47 @@ class ABREngine {
     resetCounters() {
         this.goodMediaStreak = 0;
         this.badMediaStreak = 0;
+        this.softUpgradeMisses = 0;
+        this.resetSourceFpsWindow();
+    }
+
+    resetSourceFpsWindow() {
+        this.sourceFpsWindow = [];
+        this.sourceWindowSeconds = 0;
+        this.sourceFpsAverage = null;
+    }
+
+    observeSourceFps(sourceFps, sampleSeconds) {
+        this.sourceFpsWindow.push({
+            seconds: sampleSeconds,
+            frames: sourceFps * sampleSeconds,
+        });
+        this.sourceWindowSeconds += sampleSeconds;
+        while (this.sourceWindowSeconds > ABR_CFG.SOURCE_FPS_WINDOW_SECONDS &&
+            this.sourceFpsWindow.length > 1) {
+            this.sourceWindowSeconds -= this.sourceFpsWindow.shift().seconds;
+        }
+        this.sourceFpsAverage = this.sourceFpsWindow.reduce(
+            (total, sample) => total + sample.frames, 0) / this.sourceWindowSeconds;
+    }
+
+    setPageHidden(hidden) {
+        const now = abrNow();
+        if (hidden) {
+            this.hiddenSince ??= now;
+            this.badMediaStreak = 0;
+            this.audioHealthySince = null;
+            this.resetSourceFpsWindow();
+            return;
+        }
+        if (this.hiddenSince === null) return;
+        if (this.stableSince !== null) {
+            this.stableSince += now - Math.max(this.hiddenSince, this.stableSince);
+        }
+        if (this.upgradeTrial?.confirmedAt != null) {
+            this.upgradeTrial.confirmedAt += now - Math.max(this.hiddenSince, this.upgradeTrial.confirmedAt);
+        }
+        this.hiddenSince = null;
     }
 
     beginSession() {
@@ -5925,6 +5975,7 @@ class ABREngine {
 
     // updateStats calls this once per second.
     update(s) {
+        if (this.hiddenSince !== null) return null;
         const now = abrNow();
         // Latch on every high media-RTT sample, including ticks that return
         // early for a pending/settling switch: the stat panel is showing the
@@ -6005,7 +6056,15 @@ class ABREngine {
             const rttStable = this.rttStable(s.rttMs);
             const congested = this.rttCongested(s.rttMs);
             this.observeRTT(s.rttMs);
-            const fpsLow = s.sourceFps >= ABR_CFG.SOURCE_FPS_MIN &&
+            const hasSourceFps = Number.isFinite(s.sourceFps) && s.sourceFps > 0;
+            const sampleSeconds = Number.isFinite(s.sampleSeconds) && s.sampleSeconds > 0
+                ? s.sampleSeconds : 1;
+            if (hasSourceFps) {
+                this.observeSourceFps(s.sourceFps, sampleSeconds);
+            } else {
+                this.resetSourceFpsWindow();
+            }
+            const fpsLow = Number.isFinite(s.sourceFps) && s.sourceFps >= ABR_CFG.SOURCE_FPS_MIN &&
                 Number.isFinite(s.fps) && s.fps < s.sourceFps * ABR_CFG.FPS_LOW_RATIO;
             // TCP can queue media without reporting RTP loss. Slower frame
             // arrivals count alongside an RTT spike on the same ICE pair.
@@ -6025,8 +6084,17 @@ class ABREngine {
             if (fpsLow) downgradeReason = 'fps_low';
             else if (stalled) downgradeReason = 'decode_stall';
 
-            const healthy = s.fps > 0 && !mediaBad && rttStable && s.lossPct <= ABR_CFG.LOSS_UPGRADE_PCT;
+            const decodeCaughtUp = hasSourceFps && Number.isFinite(s.statsFps) &&
+                s.statsFps > 0 && s.statsFps >= this.sourceFpsAverage - ABR_CFG.UPGRADE_FPS_TOLERANCE;
+            // A single low interval decoded count can be a stats boundary.
+            // The browser's Stats FPS decides upgrade health; consecutive
+            // low interval counts still trigger the existing downgrade path.
+            const upgradeMediaBad = networkBad || stalled ||
+                (this.upgradeTrial !== null && s.fps === 0);
+            const healthy = decodeCaughtUp && !upgradeMediaBad && rttStable &&
+                s.lossPct <= ABR_CFG.LOSS_UPGRADE_PCT;
             if (healthy) {
+                this.softUpgradeMisses = 0;
                 this.goodMediaStreak++;
                 this.stableSince ??= now;
                 if (s.sourceFps >= ABR_CFG.SOURCE_FPS_MIN) {
@@ -6039,11 +6107,20 @@ class ABREngine {
                 }
             } else {
                 this.goodMediaStreak = 0;
-                this.stableSince = null;
+                // One mildly lossy or jittery stats interval can happen on an
+                // otherwise healthy stream. Keep the observation window, but
+                // require a fresh healthy streak before trying the next layer.
+                const softMiss = decodeCaughtUp && !mediaBad && s.lossPct < ABR_CFG.LOSS_DOWNGRADE_PCT;
+                if (!softMiss || ++this.softUpgradeMisses > ABR_CFG.UPGRADE_SOFT_MISS_TOLERANCE) {
+                    this.stableSince = null;
+                }
+                this.lastReason = mediaBad ? downgradeReason : !hasSourceFps ? 'no_source_fps'
+                    : !decodeCaughtUp ? 'decode_below_source' : !rttStable ? 'rtt_unstable' : 'packet_loss';
             }
         } else {
             this.stableSince = null;
             this.resetCounters();
+            this.lastReason = 'no_video_sample';
         }
 
         const mediaBad = this.badMediaStreak >= ABR_CFG.BAD_MEDIA_CONFIRMATIONS;
@@ -6103,16 +6180,32 @@ class ABREngine {
         }
 
         const target = this.videoTrackIds[activeIndex + 1];
-        if (target === undefined || this.goodMediaStreak < ABR_CFG.GOOD_MEDIA_CONFIRMATIONS ||
-            now - this.startedAt < ABR_CFG.WARMUP_MS || now < this.upgradeBackoffUntil) return null;
-        if (this.maxLayerHeight > 0 &&
-            this.trackShortSide(target) > this.maxLayerHeight) return null;
+        if (target === undefined) return null;
+        if (this.maxLayerHeight > 0 && this.trackShortSide(target) > this.maxLayerHeight) {
+            this.lastReason = 'battery_cap';
+            return null;
+        }
+        if (now < this.upgradeBackoffUntil) {
+            this.lastReason = 'upgrade_backoff';
+            return null;
+        }
+        if (now - this.startedAt < ABR_CFG.WARMUP_MS) {
+            this.lastReason = 'warmup';
+            return null;
+        }
+        if (this.goodMediaStreak < ABR_CFG.GOOD_MEDIA_CONFIRMATIONS) {
+            this.lastReason ||= 'waiting_for_healthy_samples';
+            return null;
+        }
 
         const videoCost = this.layerCostKbps(target, activeIndex);
         const requiredKbps = (videoCost + Math.max(0, s.audioKbps || 0)) * ABR_CFG.UPGRADE_HEADROOM;
         const hasHeadroom = videoCost > 0 && s.incomingKbps >= requiredKbps;
         const stableMs = hasHeadroom ? ABR_CFG.UPGRADE_WITH_ESTIMATE_MS : ABR_CFG.UPGRADE_STABLE_MS;
-        if (now - this.stableSince < stableMs) return null;
+        if (now - this.stableSince < stableMs) {
+            this.lastReason = 'observing_stable_playback';
+            return null;
+        }
 
         this.upgradeTrial = { from: this.currentTrackId, target, confirmedAt: null };
         return this.issueSwitch(target, hasHeadroom ? 'receiver_capacity' : 'stable_playback', now);

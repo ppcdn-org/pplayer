@@ -164,7 +164,8 @@ test('page visibility changes leave media playing and clear the video stall on h
         },
     };
     runInNewContext(readSection("document.addEventListener('visibilitychange'", 'function showToast('), {
-        document, videoFreezeSince: 0,
+        document, videoFreezeSince: 0, playbackVisibilityRevision: 0,
+        abrEngine: { setPageHidden: hidden => calls.push(hidden ? 'ABR hidden' : 'ABR visible') },
         video: {
             srcObject: {},
             pause: () => assert.fail('Hiding the player must keep audio playing'),
@@ -177,5 +178,5 @@ test('page visibility changes leave media playing and clear the video stall on h
     onVisibilityChange();
     document.hidden = false;
     onVisibilityChange();
-    assert.deepEqual(calls, ['stall cancelled', 'timer cleared']);
+    assert.deepEqual(calls, ['ABR hidden', 'stall cancelled', 'timer cleared', 'ABR visible']);
 });
