@@ -1366,6 +1366,43 @@ window.addEventListener('pagehide', () => stopPlaySession('client_stopped', { be
 // the choice through SELECT_LAYER at a keyframe boundary.
 const abrEngine = new ABREngine();
 
+// Low battery is a ceiling, not a pause: keep video playing, just never above
+// 720p. (The Battery Status API is unavailable on some browsers, e.g. iOS
+// Safari, in which case this policy simply does nothing.)
+const LOW_BATTERY_LEVEL = 0.2;
+const LOW_BATTERY_MAX_HEIGHT = 720;
+let batteryManager = null;
+
+function enforceBatteryLayerCap() {
+    if (!abrEngine || !(abrEngine.maxLayerHeight > 0) || abrEngine.pendingTrackId !== null) return;
+    const current = abrEngine.currentTrackId;
+    if (!abrEngine.videoTrackIds.includes(current)) return;
+    if (abrEngine.trackShortSide(current) <= abrEngine.maxLayerHeight) return;
+    const capped = abrEngine.highestAllowedLayer();
+    if (capped === null || capped === current) return;
+    const decision = abrEngine.issueSwitch(capped, 'battery_cap', performance.now());
+    if (!decision) return;
+    abrDowngradeAt = performance.now();
+    switchMediaTrack(capped, ABR_REASON_AUTO_BANDWIDTH);
+}
+
+function applyBatteryPolicy() {
+    const low = !!batteryManager && !batteryManager.charging &&
+        Number(batteryManager.level) <= LOW_BATTERY_LEVEL;
+    abrEngine.setMaxHeight(low ? LOW_BATTERY_MAX_HEIGHT : 0);
+    if (low) enforceBatteryLayerCap();
+}
+
+function initBatteryPolicy() {
+    if (typeof navigator === 'undefined' || typeof navigator.getBattery !== 'function') return;
+    navigator.getBattery().then((battery) => {
+        batteryManager = battery;
+        applyBatteryPolicy();
+        battery.addEventListener('levelchange', applyBatteryPolicy);
+        battery.addEventListener('chargingchange', applyBatteryPolicy);
+    }).catch(() => { /* unavailable / permission denied */ });
+}
+
 function switchMediaTrack(trackId, reason) {
     if (!controlClient) return;
     if (trackId === abrEngine.audioTrackId) {
@@ -1386,6 +1423,15 @@ function switchMediaTrack(trackId, reason) {
         abrEngine.notifyLayerSwitched(trackId);
         previousTrackType = 'audio';
         return;
+    }
+    // A device cap (low battery -> 720p) applies to manual picks and initial
+    // switches too, not just the automatic ABR path.
+    if (abrEngine.maxLayerHeight > 0) {
+        const shortSide = abrEngine.trackShortSide(trackId);
+        if (shortSide > abrEngine.maxLayerHeight) {
+            const capped = abrEngine.highestAllowedLayer();
+            if (capped !== null) trackId = capped;
+        }
     }
     // Leaving audio-only for a video layer: the snapshot is no longer the
     // picture the player should show.
@@ -1585,6 +1631,37 @@ video.addEventListener('pause', () => {
     console.log('[Video] State: PAUSED');
     // A deliberate pause (or teardown) is not a stall.
     lagTracker.cancelStall();
+});
+
+// Pause only while the page is actually hidden; low battery deliberately does
+// not pause video (it only lowers the maximum ABR layer). Keep the WebRTC
+// session alive so becoming visible is instant, and remember whether this
+// pause was ours so a user pause / audio-only state is never auto-resumed.
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        if (!video || !video.srcObject) {
+            resumeAfterVisibility = false;
+            return;
+        }
+        if (videoPaused || (abrEngine && abrEngine.currentTrackId === abrEngine.audioTrackId)) {
+            resumeAfterVisibility = false;
+            return;
+        }
+        if (!video.paused) {
+            resumeAfterVisibility = true;
+            video.pause();
+            console.log('[Video] Paused (page hidden)');
+        }
+        return;
+    }
+    if (!resumeAfterVisibility) return;
+    resumeAfterVisibility = false;
+    if (video && video.srcObject && !videoPaused) {
+        console.log('[Video] Resuming after page visible');
+        video.play().catch((err) => {
+            console.warn('[Video] Visibility resume failed:', err);
+        });
+    }
 });
 
 function showToast(text) {
@@ -3275,6 +3352,7 @@ function stopStream() {
         statsInterval = null;
     }
     video.srcObject = null;
+    resumeAfterVisibility = false;
     clearAudioOnlyCover();
     pendingLayerRender = null;
     restoreLayerRenderBuffer();
@@ -3470,7 +3548,7 @@ async function updateStats() {
         // it's not deliberately paused and the ABR engine isn't parked on
         // its audio-only track - both of those legitimately read fps=0
         // without being a stall.
-        const isVideoActive = !videoPaused &&
+        const isVideoActive = !videoPaused && !document.hidden &&
             !(abrEngine && abrEngine.currentTrackId === abrEngine.audioTrackId);
         // Until the selected layer's dimensions are actually rendered, this is
         // a switch in progress, not a decode stall. A server ack plus a slow
@@ -3752,6 +3830,9 @@ function renderStatGroup(title, data) {
 
 let videoPaused = false;
 let audioPaused = false;
+// Set only by the visibility handler: the user paused deliberately or is in
+// audio-only, so becoming visible must not auto-resume.
+let resumeAfterVisibility = false;
 
 function setMediaPaused(kind, paused) {
     if (!reader || !controlClient) return;
@@ -3858,6 +3939,7 @@ function parkWarmSession() {
         statsInterval = null;
     }
     video.pause();
+    resumeAfterVisibility = false;
     catchUpController.reset();
     stallWatchdog.reset();
     lagTracker.reset();
@@ -4234,6 +4316,10 @@ if (typeof window !== 'undefined') {
 // ?appId=&streamName=, or the Stream box's default (the console homepage links
 // here with no params). A partial query string is surfaced as a link error
 // instead.
+// Start the low-battery layer cap as early as possible; it resolves
+// asynchronously and applies to the current and any later session.
+initBatteryPolicy();
+
 (function autoStartFromQuery() {
     if (typeof window !== 'undefined' && window.__PPPLAYER_SDK__) return;
     prefillStreamInput();
@@ -5353,6 +5439,9 @@ class ABREngine {
         // updateMediaState), but must not be auto-resumed by ABR.
         this.audioOnlyAuto = false;
         this.audioHealthySince = null;
+        // 0 = unlimited; set from the Battery Status API (e.g. 720 on low
+        // battery) and intentionally preserved across reset().
+        this.maxLayerHeight = 0;
 
         this.reset();
     }
@@ -5569,6 +5658,43 @@ class ABREngine {
         return abrTrackKbps(this.trackRegistry[trackId]);
     }
 
+    // Short side (the "p" number) of a video layer; 0 when SPS dimensions
+    // have not arrived yet.
+    trackShortSide(trackId) {
+        const track = this.trackRegistry[trackId];
+        if (!track) return 0;
+        const width = Number(track.width) || 0;
+        const height = Number(track.height) || 0;
+        if (width <= 0 || height <= 0) return 0;
+        return Math.min(width, height);
+    }
+
+    // Highest ladder layer whose short side fits the current cap (e.g. 720p
+    // under low battery), or null when the cap is unlimited / no layer fits.
+    highestAllowedLayer() {
+        if (!(this.maxLayerHeight > 0)) return null;
+        let best = null;
+        let bestShort = 0;
+        for (const id of this.videoTrackIds) {
+            const shortSide = this.trackShortSide(id);
+            if (shortSide > 0 && shortSide <= this.maxLayerHeight &&
+                shortSide > bestShort) {
+                best = id;
+                bestShort = shortSide;
+            }
+        }
+        return best;
+    }
+
+    // 0 disables the cap. Kept across reset()/beginSession() so a battery
+    // policy survives a reconnect.
+    setMaxHeight(height) {
+        const next = Math.max(0, Math.round(Number(height) || 0));
+        if (next === this.maxLayerHeight) return;
+        this.maxLayerHeight = next;
+        console.log(`[ABR] Max layer height: ${next > 0 ? `${next}p` : 'unlimited'}`);
+    }
+
     // Downgrades drop two rungs at once: 1440p -> 720p and 1080p -> 360p
     // (and 720p -> 360p when only that one rung remains). Clamp to the
     // lowest layer. Upgrade rollback is separate and returns to the exact
@@ -5735,6 +5861,18 @@ class ABREngine {
             return this.evaluateAudioOnlyRecovery(s, now);
         }
 
+        // Device-imposed ceiling (e.g. low battery -> 720p) takes precedence
+        // over normal ABR. Downgrade immediately to the highest allowed layer.
+        if (this.maxLayerHeight > 0) {
+            const currentShortSide = this.trackShortSide(this.currentTrackId);
+            if (currentShortSide > this.maxLayerHeight) {
+                const capped = this.highestAllowedLayer();
+                if (capped !== null && capped !== this.currentTrackId) {
+                    return this.issueSwitch(capped, 'battery_cap', now);
+                }
+            }
+        }
+
         let downgradeReason = 'congestion';
         if (s.hasVideoSample) {
             const rttStable = this.rttStable(s.rttMs);
@@ -5840,6 +5978,8 @@ class ABREngine {
         const target = this.videoTrackIds[activeIndex + 1];
         if (target === undefined || this.goodMediaStreak < ABR_CFG.GOOD_MEDIA_CONFIRMATIONS ||
             now - this.startedAt < ABR_CFG.WARMUP_MS || now < this.upgradeBackoffUntil) return null;
+        if (this.maxLayerHeight > 0 &&
+            this.trackShortSide(target) > this.maxLayerHeight) return null;
 
         const videoCost = this.layerCostKbps(target, activeIndex);
         const requiredKbps = (videoCost + Math.max(0, s.audioKbps || 0)) * ABR_CFG.UPGRADE_HEADROOM;

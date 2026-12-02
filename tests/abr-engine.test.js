@@ -103,6 +103,26 @@ test('a congestion downgrade drops two rungs (1440 -> 720, 1080 -> 360)', () => 
     }
 });
 
+test('a device max height caps high layers and blocks upgrades above it', () => {
+    const fourTracks = [
+        { id: 3, type: 'video', bitrate: 400_000, width: 640, height: 360 },
+        { id: 2, type: 'video', bitrate: 800_000, width: 1280, height: 720 },
+        { id: 1, type: 'video', bitrate: 1_600_000, width: 1920, height: 1080 },
+        { id: 0, type: 'video', bitrate: 3_200_000, width: 2560, height: 1440 },
+    ];
+    const abr = fixture(1, fourTracks);
+    abr.engine.setMaxHeight(720);
+    abr.advance(5_000);
+    const cap = abr.tick();
+    assert.equal(cap.reason, 'battery_cap');
+    assert.equal(cap.targetTrackId, 2);
+    abr.engine.notifyLayerSwitched(2);
+    abr.hold(29);
+    assert.equal(abr.tick(), null);
+    abr.engine.setMaxHeight(0);
+    assert.equal(abr.tick().targetTrackId, 1);
+});
+
 test('brief loss and a stable low-FPS source keep the current layer', () => {
     const abr = fixture();
     abr.advance(15_000);
