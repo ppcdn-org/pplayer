@@ -1,7 +1,7 @@
 // Minimal browser publishing page. Wires the form to BrowserPublisher; all
 // media/session logic lives in ppwebpublish.mjs (and p2p-answerer.mjs), so
 // this file only owns the DOM.
-import { BrowserPublisher } from './sdk/pplayer-sdk.js?v=20261201-abr20';
+import { BrowserPublisher } from './sdk/pplayer-sdk.js?v=20261202-abr32';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -25,7 +25,7 @@ window.addEventListener('message', (event) => {
   if (event.data.ppcenter) $('ppcenter').value = event.data.ppcenter;
   if (event.data.appId) $('appId').value = event.data.appId;
   if (event.data.streamName) $('streamName').value = event.data.streamName;
-  setStatus('已从控制台获取登录态');
+  setStatus('Signed-in state received from the console');
 });
 if (window.opener) {
   window.opener.postMessage({ type: 'ppcdn-publish-ready' }, PARENT_ORIGIN || '*');
@@ -58,7 +58,7 @@ function setStatus(text, isError = false) {
 
 function describe(state, detail) {
   if (state === 'p2p' && detail?.type) return `p2p: ${detail.type}`;
-  if (state === 'nat-probe') return '正在探测 NAT（P2P 需要）…';
+  if (state === 'nat-probe') return 'Probing NAT (required for P2P)...';
   return state;
 }
 
@@ -68,12 +68,12 @@ $('start').addEventListener('click', async () => {
   const appId = $('appId').value.trim();
   const streamName = $('streamName').value.trim();
   if (!token || !appId || !streamName) {
-    setStatus('请填写 Token、appId 和 streamName', true);
+    setStatus('Enter Token, appId, and streamName', true);
     return;
   }
 
   $('start').disabled = true;
-  setStatus('启动中…');
+  setStatus('Starting...');
   publisher = new BrowserPublisher({
     ppcenter: $('ppcenter').value.trim(),
     token,
@@ -89,12 +89,12 @@ $('start').addEventListener('click', async () => {
   try {
     const decision = await publisher.start();
     $('preview').srcObject = publisher.stream;
-    setStatus(`推流中：${decision.codec?.toUpperCase() || 'H264'} · session ${decision.sessionId}`
-      + (decision.signal ? ' · P2P 已启用' : ''));
+    setStatus(`Publishing: ${decision.codec?.toUpperCase() || 'H264'} · session ${decision.sessionId}`
+      + (decision.signal ? ' · P2P enabled' : ''));
     $('switch').disabled = false;
     $('stop').disabled = false;
   } catch (error) {
-    setStatus(`启动失败：${error?.code || error?.message || error}`, true);
+    setStatus(`Start failed: ${error?.code || error?.message || error}`, true);
     publisher = null;
     $('start').disabled = false;
   }
@@ -106,10 +106,10 @@ $('switch').addEventListener('click', async () => {
   try {
     if (await publisher.switchCamera()) {
       $('preview').srcObject = publisher.stream;
-      setStatus(`已切换到${publisher.facingMode === 'user' ? '前置' : '后置'}摄像头`);
+      setStatus(`Switched to ${publisher.facingMode === 'user' ? 'front' : 'rear'} camera`);
     }
   } catch (error) {
-    setStatus(`切换摄像头失败：${error?.message || error}`, true);
+      setStatus(`Switch camera failed: ${error?.message || error}`, true);
   } finally {
     $('switch').disabled = false;
   }
@@ -124,7 +124,7 @@ $('stop').addEventListener('click', async () => {
     publisher = null;
     $('preview').srcObject = null;
     $('start').disabled = false;
-    setStatus('已停止');
+    setStatus('Stopped');
   }
 });
 
@@ -132,7 +132,7 @@ $('watch').addEventListener('click', () => {
   const appId = $('appId').value.trim();
   const streamName = ($('streamName').value.trim() || 'B01-frontView').replace(/\/(h264|hevc)$/i, '');
   if (!appId) {
-    setStatus('请先填写 appId', true);
+    setStatus('Enter appId first', true);
     return;
   }
   const url = new URL('https://pplayer.pp-cdn.org/');

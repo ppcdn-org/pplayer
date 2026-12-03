@@ -1,28 +1,28 @@
 # pplayer
 
-pplayer 是 PPCDN 的浏览器端 WebRTC 播放/推流 SDK 与测试页面。
+pplayer is the browser-side WebRTC playback/publishing SDK and test UI for PPCDN.
 
-它通过 ppcenter 的播放决策连接 edge 节点，也支持与发布端建立 P2P 直连；客户端根据 WebRTC 接收统计做自适应码率（ABR）、弱网降级、音频兜底和 ICE 传输回退。
+It connects to edge nodes using a play decision from ppcenter and can also establish direct P2P playback with a publisher. The client uses WebRTC receive statistics for adaptive bitrate (ABR), weak-network downgrades, audio-only fallback, and ICE transport fallback.
 
-## 目录
+## Layout
 
 ```text
 pplayer/
-├── index.html / app.js / app.css   # 播放控制台
-├── publish.html / publish.js       # 浏览器推流页面
-├── sdk/pplayer-sdk.js              # 已打包的 ESM SDK（播放 + 推流）
-├── tests/                          # node --test 单元测试
-├── NIOES8001.jpeg                  # 静态资源
+├── index.html / app.js / app.css   # Playback console
+├── publish.html / publish.js       # Browser camera publishing page
+├── sdk/pplayer-sdk.js              # Bundled ESM SDK (playback + publishing)
+├── tests/                          # node --test unit tests
+├── NIOES8001.jpeg                  # Static asset
 └── package.json
 ```
 
-`index.html` 是播放页面，`publish.html` 是网页摄像头推流页面；两者都直接引用 `sdk/pplayer-sdk.js`。
+`index.html` is the playback page and `publish.html` is the browser camera publishing page. Both load `sdk/pplayer-sdk.js` directly.
 
-SDK 是提交在仓库里的 bundle，没有单独的前端构建步骤。修改 SDK 时直接改 `sdk/pplayer-sdk.js`，然后同步更新页面里的 `?v=` 版本号。
+The SDK is a committed bundle; there is no separate frontend build step. Edit `sdk/pplayer-sdk.js` directly and update the `?v=` cache-busting version in the pages when changing it.
 
-## 本地运行
+## Run locally
 
-需要任意静态 HTTP 服务（ES Module 不能直接通过 `file://` 打开）：
+Any static HTTP server works (ES modules cannot be opened directly via `file://`):
 
 ```bash
 npm run serve
@@ -30,17 +30,17 @@ npm run serve
 # http://localhost:5177/publish.html
 ```
 
-也可以使用 `python -m http.server`、Nginx、Caddy 等。
+You can also use `python -m http.server`, Nginx, Caddy, etc.
 
-## 播放页面
+## Playback page
 
-打开：
+Open:
 
 ```text
 http://localhost:5177/?appId=<appId>&streamName=<streamName>
 ```
 
-或使用带签名的播放链接：
+Or use a signed playback link:
 
 ```text
 ?ppcenter=https://api.pp-cdn.org
@@ -52,52 +52,52 @@ http://localhost:5177/?appId=<appId>&streamName=<streamName>
 &p2p=1
 ```
 
-也支持直接播放 WHEP URL：
+A direct WHEP URL is also supported:
 
 ```text
 ?url=https://edge.example.com/<path>/whep
 ```
 
-页面按钮：
+Page controls:
 
-| 控件 | 作用 |
+| Control | Purpose |
 | --- | --- |
-| Start | 按输入框播放 |
-| Exit | 完整停止（关闭 WHEP/控制 WS，不保留热会话） |
-| Quality | `Auto (ABR)`、具体分辨率或 `Audio only` |
-| P2P | 优先 P2P 直连，失败自动回 edge |
-| Pause Video | 暂停/恢复视频轨（控制面 `SET_MEDIA_STATE`） |
-| Pause Audio | 暂停/恢复音频轨 |
-| Mute | 本地静音，不影响服务端 |
-| Snapshot | 下载当前帧 |
-| Record | 录制 60 秒 WebM |
-| Stats | 显示/隐藏统计面板 |
+| Start | Play the stream in the input |
+| Exit | Full stop (closes WHEP/control WS; no warm session is kept) |
+| Quality | `Auto (ABR)`, a specific resolution, or `Audio only` |
+| P2P | Prefer direct P2P; fall back to edge automatically |
+| Pause Video | Pause/resume the video track (`SET_MEDIA_STATE`) |
+| Pause Audio | Pause/resume the audio track |
+| Mute | Local mute only; does not affect the server |
+| Snapshot | Download the current frame |
+| Record | Record 60 seconds of WebM |
+| Stats | Show/hide the statistics panel |
 
-### 常用 URL 参数
+### Common URL parameters
 
-| 参数 | 说明 |
+| Parameter | Description |
 | --- | --- |
-| `appId` / `streamName` | 播放目标；`streamName` 后可带 `/h264`、`/hevc` |
-| `ppcenter` | ppcenter 地址，默认 `https://api.pp-cdn.org` |
-| `txTime` / `txSecret` | ppcenter 生成的短期播放签名，不能把 appSecret 放进浏览器 |
-| `url` | 直接 WHEP URL（可代替 appId/streamName） |
-| `codec` | `h264` 或 `hevc`；不填则自动探测 |
-| `p2p` | `0`/`false` 强制 edge-only |
-| `autoplay` | `0` 禁止自动播放 |
-| `initialHeight` | 初始目标高度（例如 `360`），客户端 ABR 也会参考 |
-| `bufferMs` | 本地 playout buffer，默认 `50` |
-| `tcpFallbackRttMs` | 启动阶段 UDP RTT 超过该值尝试 TCP，默认 `300` |
-| `natProbe` | `0`/`false` 禁用 P2P NAT 探测 |
-| `natProbeGraceMs` | 等待 NAT 探测的宽限时间 |
-| `tokenCache` | `0`/`false` 禁止播放 token 缓存 |
-| `catchupTargetMs` | 追帧目标延迟，默认 `850` |
-| `debug` | 输出更详细的 ICE/P2P/SDP 调试日志 |
-| `p2ptrial=1` | 允许可见的 P2P 试用/回退路径（调试用） |
-| `p2psei=0` | 关闭 P2P 的 SEI 时间戳读取 |
+| `appId` / `streamName` | Playback target; `streamName` may include `/h264` or `/hevc` |
+| `ppcenter` | ppcenter address; defaults to `https://api.pp-cdn.org` |
+| `txTime` / `txSecret` | Short-lived playback signature from ppcenter; never put appSecret in the browser |
+| `url` | Direct WHEP URL (instead of appId/streamName) |
+| `codec` | `h264` or `hevc`; auto-detected when omitted |
+| `p2p` | `0`/`false` forces edge-only |
+| `autoplay` | `0` disables autoplay |
+| `initialHeight` | Initial target height (for example `360`); also used by client ABR |
+| `bufferMs` | Local playout buffer; default `50` |
+| `tcpFallbackRttMs` | Try TCP at startup when UDP RTT exceeds this value; default `300` |
+| `natProbe` | `0`/`false` disables the P2P NAT probe |
+| `natProbeGraceMs` | Grace period for the NAT probe |
+| `tokenCache` | `0`/`false` disables playback token caching |
+| `catchupTargetMs` | Catch-up target latency; default `850` |
+| `debug` | Enables detailed ICE/P2P/SDP debug logs |
+| `p2ptrial=1` | Allows a visible P2P trial/fallback path (debug) |
+| `p2psei=0` | Disables SEI timestamp reading on P2P |
 
-## SDK 用法
+## SDK usage
 
-### 播放
+### Playback
 
 ```js
 import PPPlayer from './sdk/pplayer-sdk.js';
@@ -108,7 +108,7 @@ const player = await PPPlayer.create({
     console.log('tracks', tracks, 'active', activeId);
   },
   onFrameTimestamp(timestampMs) {
-    // OBS 绝对时间戳 / 端到端延迟测量
+    // OBS absolute timestamp / end-to-end delay measurement
   },
 });
 
@@ -118,30 +118,30 @@ await player.play({
   p2p: true,
 });
 
-// 可选
-await player.switch_quality('auto');       // 或具体 track id / 'Audio only' 的 id
+// Optional
+await player.switch_quality('auto');       // or a track id
 await player.pause_video(true);
 await player.pause_audio(false);
 await player.connect_p2p(false);
 await player.show_statistics();
 
-// 完整停止
+// Full stop
 await player.destroy();
 ```
 
-`PPPlayer.create()` 常用选项：
+Common `PPPlayer.create()` options:
 
-| 选项 | 说明 |
+| Option | Description |
 | --- | --- |
-| `container` | CSS selector 或 DOM Element |
-| `width` / `height` / `aspectRatio` / `fit` | 播放器布局 |
-| `controls` | `false` 时隐藏 SDK 自带控件 |
-| `onTracksInfo` | 轨道/码率层变化回调 |
-| `onFrameTimestamp` | 解码帧时间戳回调 |
-| `onReady` | 初始化完成回调 |
-| `natProbe` / `natProbeGraceMs` / `tokenCache` | 传给 SDK 配置 |
+| `container` | CSS selector or DOM Element |
+| `width` / `height` / `aspectRatio` / `fit` | Player layout |
+| `controls` | Set `false` to hide built-in controls |
+| `onTracksInfo` | Track/layer change callback |
+| `onFrameTimestamp` | Decoded frame timestamp callback |
+| `onReady` | Initialization callback |
+| `natProbe` / `natProbeGraceMs` / `tokenCache` | SDK configuration overrides |
 
-`play()` 接受：
+`play()` accepts:
 
 ```js
 {
@@ -153,28 +153,28 @@ await player.destroy();
 }
 ```
 
-主要方法：
+Main methods:
 
-| 方法 | 说明 |
+| Method | Description |
 | --- | --- |
-| `play(options)` | 播放 |
-| `preconnect(options)` | 预热 WHEP/ICE，随后 `play` 复用 |
-| `exit({ force })` | `force: true` 完整停止；默认可能保留热会话 |
-| `switch_quality(target)` | `auto`、track id 或音频层 |
-| `connect_p2p(enabled)` | 重连为 P2P/edge |
-| `pause_video` / `resume_video` | 视频暂停/恢复 |
-| `pause_audio` / `resume_audio` | 音频暂停/恢复 |
-| `mute` / `unmute` | 本地静音 |
-| `snapshot()` | 返回图片 Blob |
-| `record()` | 开始/停止 60s 录制 |
-| `fullscreen()` | 全屏 |
-| `show_statistics()` / `hide_statistics()` | 统计面板 |
-| `get_tracks()` | 当前轨道列表 |
+| `play(options)` | Start playback |
+| `preconnect(options)` | Warm up WHEP/ICE, then reuse it in `play` |
+| `exit({ force })` | `force: true` fully stops; the default may keep a warm session |
+| `switch_quality(target)` | `auto`, a track id, or the audio track |
+| `connect_p2p(enabled)` | Reconnect as P2P/edge |
+| `pause_video` / `resume_video` | Pause/resume video |
+| `pause_audio` / `resume_audio` | Pause/resume audio |
+| `mute` / `unmute` | Local mute |
+| `snapshot()` | Returns an image Blob |
+| `record()` | Start/stop a 60s recording |
+| `fullscreen()` | Fullscreen |
+| `show_statistics()` / `hide_statistics()` | Statistics panel |
+| `get_tracks()` | Current tracks |
 | `get_state()` | `playing/path/videoPaused/audioPaused/muted/recording/quality/p2p/tracks` |
-| `set_viewport()` / `get_viewport()` | 布局 |
-| `destroy()` | 停止并卸载播放器 |
+| `set_viewport()` / `get_viewport()` | Layout |
+| `destroy()` | Stop and unmount the player |
 
-### 推流
+### Publishing
 
 ```js
 import { BrowserPublisher } from './sdk/pplayer-sdk.js';
@@ -184,7 +184,7 @@ const publisher = new BrowserPublisher({
   token: '<JWT>',
   appId: 'appId',
   streamName: 'streamName',
-  codec: 'h264',          // null 为自动，vp8 仅兜底
+  codec: 'h264',          // null = auto; vp8 is fallback-only
   simulcast: false,
   seiTimestamps: true,
   p2p: true,
@@ -198,75 +198,75 @@ await publisher.switchCamera();
 await publisher.stop();
 ```
 
-推流页面使用控制台登录后的 JWT，不会在浏览器中使用 appSecret。P2P 推流需要 NAT 探测，SDK 会自动探测；失败时仍可走 edge/中继。
+The publishing page uses a JWT from the console and never uses appSecret in the browser. P2P publishing requires a NAT probe; the SDK runs it automatically. If it fails, publishing still works through the edge/relay.
 
-## 播放行为
+## Playback behavior
 
 ### ABR
 
-ABR 决策完全在客户端，使用 WebRTC 接收侧统计（丢包、FPS、RTT、到达帧率、可选接收容量），服务端只执行 `SELECT_LAYER`。
+ABR decisions run entirely in the client using WebRTC receive statistics (loss, FPS, RTT, arrival FPS, optional receiver capacity). The server only executes `SELECT_LAYER`.
 
-- 启动 warmup 约 15 秒；层切换后等待 settle。
-- 升档逐级进行，有 trial 观察期和退避；连续失败会指数退避。
-- 降档一次可跨两级（例如 1440→720、1080→360）。
-- 最低视频层仍不可用时进入 `audio only`；音频恢复健康后自动尝试回视频。
-- 硬解码卡死（在收流但 `fps=0`）会计入坏媒体，而不是无限等待。
-- 切层时等待目标分辨率真正上屏；期间不把“还没渲染”误判为卡顿。最长等待 30 秒。
-- `RTT (media) > 800ms` 时禁止升档，并锁 5 秒；高 RTT 升档 trial 会回滚。
-- 手动选择层级始终优先于自动 ABR。
-- 设备低电量（`navigator.getBattery()`，未充电且电量 ≤20%）时最高层限制为 **720p**；当前高于 720p 会降档，恢复充电或电量回升后解除。视频不会因低电量主动暂停。
-- 视频长时间卡顿（约 5 秒）会进入音频兜底；后台标签页的隐藏时间不算视频卡顿。
+- About 15 seconds of warmup; a settle period follows each layer switch.
+- Upgrades go one layer at a time with a trial period and backoff; repeated failures back off exponentially.
+- A downgrade can drop two rungs at once (for example 1440→720, 1080→360).
+- If the lowest video layer is still unhealthy, the player switches to `audio only`; it retries video after audio recovers.
+- A hard decode stall (receiving data but `fps=0`) counts as bad media instead of waiting forever.
+- A switch waits for the target resolution to actually render; this transition is not mistaken for a stall. The wait is capped at 30 seconds.
+- `RTT (media) > 800ms` blocks upgrades and latches for 5 seconds; an active upgrade trial rolls back on high RTT.
+- A manual layer selection always wins over automatic ABR (the low-battery 720p cap still applies).
+- On low battery (`navigator.getBattery()`, not charging, level ≤20%), the maximum layer is capped at **720p**. A higher current layer is downgraded; the cap is removed when charging or when the level recovers. Video is not paused just because of low battery.
+- A long video freeze (about 5 seconds) enters audio-only fallback. Hidden-tab time is not counted as a video stall.
 
-### ICE / 传输
+### ICE / transport
 
-- 默认 UDP 优先，edge 的 TCP candidate 会被筛掉，只有需要时才使用 TCP。
-- UDP 连不上时尝试 edge 的 TCP；TCP 连不上时回退 UDP。
-- 为避免死循环，transport 切换最多 **2 次**；稳定连接 15 秒后重置切换预算。
-- 记住上次成功连接的传输方式，下一次连接优先使用；记录在
-  `localStorage["pplayer.iceTransport.v1"]`，有效期 **30 分钟**。
-- 媒体 RTT > 2 秒会主动用 TCP 重新协商当前 WHEP 会话（连续 2 个 1Hz 采样确认）。
-- 启动阶段 UDP RTT 高且接收容量足够时也可能尝试 TCP。
+- UDP is preferred; TCP candidates from the edge are filtered out unless needed.
+- If UDP cannot connect, the client tries the edge's TCP. If TCP cannot connect, it falls back to UDP.
+- To avoid a loop, transport switching is capped at **2 switches**. A connection that stays up for 15 seconds resets the budget.
+- The last successful transport is remembered and preferred for the next connection. It is stored in
+  `localStorage["pplayer.iceTransport.v1"]` with a **30-minute** TTL.
+- If media RTT exceeds 2 seconds (two consecutive 1Hz samples), the current WHEP session is renegotiated over TCP.
+- At startup, a high UDP RTT with enough receive capacity may also trigger a TCP attempt.
 
-### 后台、音频与可见性
+### Background, audio, and visibility
 
-- 页面隐藏时 SDK 不把隐藏时间当作视频卡顿，也不会暂停共享 media element，音频可以继续在后台播放。
-- 回到前台后由浏览器/播放路径继续渲染；重卡顿或 P2P 断开时会进入音频兜底或回 edge。
-- 音频兜底会保留最后一帧封面，避免播放器区域变黑。
+- While the page is hidden, hidden time is not counted as a video stall. The shared media element is not paused, so audio can continue in the background.
+- When the page becomes visible again, the browser/playback path resumes rendering. Heavy lag or a P2P disconnect can trigger audio-only or an edge fallback.
+- Audio-only fallback shows the last frame as a cover so the player area does not go black.
 
-## 统计面板
+## Statistics panel
 
-统计来自 `RTCPeerConnection.getStats()` 和 `requestVideoFrameCallback`，常见字段：
+Statistics come from `RTCPeerConnection.getStats()` and `requestVideoFrameCallback`. Common fields:
 
-- 路径：`edge-node` / `p2p`
-- `RTT (media)`：选中 ICE candidate pair 的 RTCP RTT（不是 TimeSync RTT）
-- 丢包率、码率、分辨率、当前层
-- 解码 FPS、源 FPS、到达 FPS
-- jitter buffer、端到端延迟
-- 音频/视频暂停状态
+- Path: `edge-node` / `p2p`
+- `RTT (media)`: RTCP RTT of the selected ICE candidate pair (not the TimeSync RTT)
+- Loss, bitrate, resolution, active layer
+- Decoded FPS, source FPS, arrival FPS
+- Jitter buffer and end-to-end delay
+- Audio/video pause state
 
-排查弱网时以 `RTT (media)`、丢包和 FPS 为准。Chrome DevTools 的 3G 节流主要影响 HTTP/WebSocket，**不一定限制 WebRTC UDP 媒体**；要验证 ABR/ICE，建议用路由器或 Linux 网关的 `tc netem` 做真实链路限速/丢包/延迟。
+For weak-network debugging, use `RTT (media)`, loss, and FPS. Chrome DevTools 3G throttling mainly affects HTTP/WebSocket and **does not necessarily throttle WebRTC UDP media**. To validate ABR/ICE, use a router or Linux gateway with `tc netem` for real latency, loss, and bandwidth limits.
 
-## 测试
+## Tests
 
 ```bash
 node --test tests/*.test.js
 ```
 
-当前测试覆盖 ABR 升降档、音频兜底、RTT 限制、低电量上限、ICE 回退策略等。
+The tests cover ABR up/down switches, audio-only fallback, RTT limits, low-battery caps, ICE fallback policy, and related behavior.
 
-## 部署
+## Deployment
 
-pplayer 是纯静态资源：
+pplayer is a set of static files:
 
-- 将 `index.html`、`app.js`、`app.css`、`publish.html`、`publish.js`、`sdk/pplayer-sdk.js` 等部署到 HTTPS 静态站点。
-- SDK 修改后同步更新 `index.html` / `publish.html` 以及 `app.js` / `publish.js` 中的 `?v=` 版本号，避免浏览器缓存旧 bundle。
-- 生产环境不要提交或暴露 token、appSecret、私钥；播放签名由 ppcenter 生成，推流使用短期 JWT。
-- 播放能力依赖浏览器 WebRTC、H264/HEVC 解码；iOS Safari、无 Battery Status API 的浏览器、受限自动播放策略会有平台差异。
+- Deploy `index.html`, `app.js`, `app.css`, `publish.html`, `publish.js`, `sdk/pplayer-sdk.js`, etc. to an HTTPS static site.
+- After changing the SDK, update the `?v=` version in `index.html` / `publish.html` and in `app.js` / `publish.js` to avoid stale browser caches.
+- Never commit or expose tokens, appSecret, or private keys. Playback signatures are generated by ppcenter; publishing uses a short-lived JWT.
+- Playback depends on browser WebRTC and H264/HEVC decoding. iOS Safari, browsers without the Battery Status API, and autoplay restrictions have platform-specific behavior.
 
-## 常见问题
+## Troubleshooting
 
-- **`no healthy edge is available` / 503**：ppcenter 没有可用 edge，检查边缘健康。
-- **404**：当前 codec 路径不存在，尝试切换 `codec` 或去掉 `/h264`、`/hevc`。
-- **WS 控制通道断开**：WHEP 会话可能需要重新协商；SDK 会自动重连，日志会显示 `waiting for WHEP to re-negotiate`。
-- **一直无画面**：检查 ICE/UDP/TCP、NAT、HTTPS、CORS、浏览器解码能力，并打开统计面板和 `?debug` 日志。
-- **弱网下频繁切层**：用真实链路限速复现，观察 `RTT (media)`、丢包、FPS；必要时调整 `?bufferMs` 或服务端码率层。
+- **`no healthy edge is available` / 503**: ppcenter has no healthy edge; check edge health.
+- **404**: The selected codec path does not exist; try another `codec` or remove `/h264`/`/hevc`.
+- **Control WS disconnected**: The WHEP session may need to renegotiate; the SDK reconnects automatically and logs `waiting for WHEP to re-negotiate`.
+- **No frames**: Check ICE/UDP/TCP, NAT, HTTPS, CORS, and browser decoding. Open the statistics panel and `?debug` logs.
+- **Frequent switches on a weak link**: Reproduce with real link throttling and watch `RTT (media)`, loss, and FPS. Adjust `?bufferMs` or server layer bitrates if needed.

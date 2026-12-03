@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>PPCDN 网页推流</title>
+  <title>PPCDN Browser Publishing</title>
   <style>
     :root { color-scheme: light dark; }
     body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
@@ -22,38 +22,38 @@
   </style>
 </head>
 <body>
-  <h1>PPCDN 网页推流</h1>
+  <h1>PPCDN Browser Publishing</h1>
   <p class="hint">
-    在控制台登录后复制用户 Token（JWT）。网页只持有短期 WHIP 凭据，绝不接触 appSecret。
-    H264 支持自适应码率与精确时延；VP8 仅作兜底。
+    Sign in to the console and copy the user Token (JWT). The page only holds short-lived WHIP credentials and never touches appSecret.
+    H264 supports adaptive bitrate and precise latency; VP8 is a fallback only.
   </p>
 
   <form id="form" autocomplete="off">
     <label>ppcenter<input id="ppcenter" type="text" value="https://api.pp-cdn.org" /></label>
-    <label>用户 Token (JWT)<input id="token" type="password" /></label>
+    <label>User Token (JWT)<input id="token" type="password" /></label>
     <label>appId<input id="appId" type="text" /></label>
     <label>streamName<input id="streamName" type="text" /></label>
-    <label>视频编码
+    <label>Video codec
       <select id="codec">
-        <option value="auto">自动（优先 H264）</option>
+        <option value="auto">Auto (prefer H264)</option>
         <option value="h264">H264</option>
-        <option value="vp8">VP8（兜底，无 ABR/P2P/时延）</option>
+        <option value="vp8">VP8 (fallback; no ABR/P2P/latency)</option>
       </select>
     </label>
     <div class="row">
-      <label><input id="p2p" type="checkbox" checked /> 启用 P2P 直连</label>
+      <label><input id="p2p" type="checkbox" checked /> Enable direct P2P</label>
     </div>
     <div class="row">
-      <button id="start" type="button">开始推流</button>
-      <button id="switch" type="button" disabled>切换摄像头</button>
-      <button id="stop" type="button" disabled>停止</button>
-      <button id="watch" type="button">pplayer 拉流观看</button>
+      <button id="start" type="button">Start publishing</button>
+      <button id="switch" type="button" disabled>Switch camera</button>
+      <button id="stop" type="button" disabled>Stop</button>
+      <button id="watch" type="button">Watch in pplayer</button>
     </div>
   </form>
 
   <video id="preview" muted autoplay playsinline></video>
   <div id="status"></div>
 
-  <script type="module" src="./publish.js?v=20261201-abr20"></script>
+  <script type="module" src="./publish.js?v=20261202-abr32"></script>
 </body>
 </html>
