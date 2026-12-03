@@ -527,29 +527,132 @@ function clampTcpFallbackRtt(value) {
 })();
 
 function startupBegin() {
+    stopStartupMediaStats(startupTrace);
     startupTrace = {
         id: ++startupSequence,
         startedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
         marks: new Map(),
         peerCount: 0,
+        videoFrames: new Map(),
+        statsTimer: null,
+        statsPC: null,
         finished: false,
     };
     return startupTrace;
 }
 
-function startupMark(name, extra = '', trace = startupTrace, since = '') {
+function startupMark(name, extra = '', trace = startupTrace, since = '', timestamp) {
     if (!trace || trace !== startupTrace || trace.finished || trace.marks.has(name)) return;
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const now = Number.isFinite(timestamp) ? timestamp
+        : typeof performance !== 'undefined' ? performance.now() : Date.now();
     const elapsed = now - trace.startedAt;
     const start = trace.marks.get(since);
     const duration = start === undefined ? '' : ` duration=${Math.round(elapsed - start)}ms since=${since}`;
     trace.marks.set(name, elapsed);
     console.log(`[Startup] ${name} +${Math.round(elapsed)}ms (run=${trace.id}${duration})${extra ? ` ${extra}` : ''}`);
     if (name === 'first-frame') {
+        stopStartupMediaStats(trace);
         trace.finished = true;
         const parts = [...trace.marks.entries()].map(([key, value]) => `${key}=${Math.round(value)}ms`);
         console.log(`[Startup] total ${Math.round(elapsed)}ms (run=${trace.id}, ${parts.join(', ')})`);
     }
+}
+
+function recordStartupVideoFrame(frame, prefix, trace) {
+    if (!trace || trace !== startupTrace || trace.finished) return;
+    const now = performance.now();
+    let rtpTimestamp = frame.timestamp;
+    try {
+        const metadata = frame.getMetadata?.();
+        if (Number.isFinite(metadata?.rtpTimestamp)) rtpTimestamp = metadata.rtpTimestamp;
+    } catch { /* Legacy encoded streams still expose the RTP timestamp directly. */ }
+    const label = Number.isFinite(rtpTimestamp) ? `rtp=${rtpTimestamp}` : '';
+    startupMark(prefix + 'video-frame-received', label, trace, prefix + 'dtls-video-connected', now);
+    if (frame.type === 'key') {
+        startupMark(prefix + 'video-keyframe-received', label, trace, prefix + 'dtls-video-connected', now);
+    }
+    if (Number.isFinite(rtpTimestamp)) {
+        trace.videoFrames.set(rtpTimestamp, { at: now, type: frame.type });
+        if (trace.videoFrames.size > 120) trace.videoFrames.delete(trace.videoFrames.keys().next().value);
+    }
+}
+
+function recordStartupPresentation(now, metadata, trace) {
+    if (!trace || trace !== startupTrace || trace.finished) return;
+    const encoded = trace.videoFrames.get(metadata.rtpTimestamp);
+    const receiveTime = metadata.receiveTime;
+    const presentationTime = metadata.presentationTime;
+    if (Number.isFinite(receiveTime) && receiveTime >= trace.startedAt && receiveTime <= now) {
+        startupMark('presented-frame-received', 'source=frame-metadata', trace, '', receiveTime);
+    }
+    if (encoded) {
+        startupMark('presented-frame-encoded', `rtp=${metadata.rtpTimestamp} type=${encoded.type}`,
+            trace, 'presented-frame-received', encoded.at);
+    }
+    if (Number.isFinite(presentationTime) && presentationTime >= trace.startedAt && presentationTime <= now) {
+        startupMark('presented-frame-composited', 'source=frame-metadata', trace,
+            encoded ? 'presented-frame-encoded' : 'presented-frame-received', presentationTime);
+    }
+    const details = [`matched-encoded-frame=${!!encoded}`];
+    const durations = {
+        'decoder-processing': Number.isFinite(metadata.processingDuration) ? metadata.processingDuration * 1000 : NaN,
+        'receive-to-compositor': presentationTime - receiveTime,
+        'callback-after-compositor': now - presentationTime,
+        'compositor-to-expected-display': metadata.expectedDisplayTime - presentationTime,
+    };
+    for (const [name, value] of Object.entries(durations)) {
+        if (Number.isFinite(value) && value >= 0) details.push(`${name}=${value.toFixed(1)}ms`);
+    }
+    if (Number.isFinite(metadata.rtpTimestamp)) details.push(`rtp=${metadata.rtpTimestamp}`);
+    startupMark('first-frame-detail', details.join(' '), trace);
+}
+
+function stopStartupMediaStats(trace) {
+    if (!trace) return;
+    if (trace.statsTimer !== null) clearTimeout(trace.statsTimer);
+    trace.statsTimer = null;
+    trace.statsPC = null;
+}
+
+// Observe the first decoded frame with bounded polling. These marks are
+// observations with a nominal 100ms resolution, not decoder event timestamps.
+function startStartupMediaStats(pc, trace = startupTrace) {
+    if (!pc || !trace || trace !== startupTrace || trace.finished || trace.statsPC === pc) return;
+    stopStartupMediaStats(trace);
+    trace.statsPC = pc;
+    const startedAt = performance.now();
+    const active = () => trace === startupTrace && !trace.finished && trace.statsPC === pc;
+    const sample = async () => {
+        if (!active() || pc.connectionState === 'closed') return;
+        let decoded = false;
+        try {
+            const stats = await pc.getStats();
+            if (!active()) return;
+            stats.forEach(report => {
+                if (report.type !== 'inbound-rtp' || report.kind !== 'video') return;
+                if (report.packetsReceived > 0) {
+                    startupMark('video-first-packet-observed', 'sampling=100ms', trace, 'pc-connected');
+                }
+                if (report.framesDecoded > 0) {
+                    decoded = true;
+                    const details = [`sampling=100ms frames=${report.framesDecoded}`];
+                    if (Number.isFinite(report.keyFramesDecoded)) details.push(`keyframes=${report.keyFramesDecoded}`);
+                    if (Number.isFinite(report.totalDecodeTime)) details.push(`total-decode=${(report.totalDecodeTime * 1000).toFixed(1)}ms`);
+                    if (report.jitterBufferEmittedCount > 0 && Number.isFinite(report.jitterBufferDelay)) {
+                        details.push(`jitter-buffer-avg=${(report.jitterBufferDelay * 1000 / report.jitterBufferEmittedCount).toFixed(1)}ms`);
+                    }
+                    startupMark('video-first-decode-observed', details.join(' '), trace, 'media-attached');
+                }
+            });
+        } catch { /* Unsupported or closing peers cannot affect playback. */ }
+        if (!active()) return;
+        if (decoded || performance.now() - startedAt >= 10000) {
+            stopStartupMediaStats(trace);
+        } else {
+            trace.statsTimer = setTimeout(sample, 100);
+        }
+    };
+    sample();
 }
 
 function tokenCacheKey(ppcenter, appId, streamName) {
@@ -1297,11 +1400,12 @@ function armFirstVideoFrameCallback(generation) {
     video.requestVideoFrameCallback((now, metadata = {}) => {
         if (generation !== readerGeneration) return;
         lastVideoPlaybackPeer = playbackPeer();
+        recordStartupPresentation(now, metadata, trace);
+        const decode = Number.isFinite(metadata.processingDuration)
+            ? ` decoder-processing=${(metadata.processingDuration * 1000).toFixed(1)}ms` : '';
+        startupMark('first-frame', 'source=video-frame-callback' + decode, trace, 'media-attached');
         if (firstFrameAt === null) {
             firstFrameAt = Date.now();
-            const decode = Number.isFinite(metadata.processingDuration)
-                ? `decoder-processing=${(metadata.processingDuration * 1000).toFixed(1)}ms` : '';
-            startupMark('first-frame', decode, trace, 'media-attached');
             reportPlayOutcome(activePlayConfig, activePlaybackPathName || 'edge');
         }
     });
@@ -1313,6 +1417,7 @@ function attachEdgeMedia(stream, generation) {
     pendingEdgeMediaStream = null;
     attachPlaybackMedia(stream);
     startupMark('media-attached', '', startupTrace, 'pc-connected');
+    startStartupMediaStats(playbackPeer());
     armFirstVideoFrameCallback(generation);
 }
 
@@ -1764,7 +1869,12 @@ video.addEventListener('resize', () => {
 });
 
 video.addEventListener('loadedmetadata', () => {
+    if (video.srcObject) startupMark('media-metadata-loaded', `readyState=${video.readyState}`, startupTrace, 'media-attached');
     console.log(`[Video] Metadata loaded. Initial size: ${video.videoWidth}x${video.videoHeight}`);
+});
+
+video.addEventListener('loadeddata', () => {
+    if (video.srcObject) startupMark('media-loadeddata', `readyState=${video.readyState}`, startupTrace, 'media-attached');
 });
 
 // ✅ NEW: Monitor video state for debugging
@@ -1788,6 +1898,7 @@ video.addEventListener('waiting', () => {
 });
 
 video.addEventListener('playing', () => {
+    if (video.srcObject) startupMark('media-playing', `readyState=${video.readyState} hidden=${document.hidden}`, startupTrace, 'media-attached');
     console.log('[Video] State: PLAYING');
     clearHeavyLagTimer();
     if (lagTracker.stalledSince !== null && Date.now() - lagTracker.stalledSince > HEAVY_LAG_MS) {
@@ -2173,6 +2284,7 @@ function negotiateAndConnect(generation, url, codecType) {
         onTrack: (evt) => {
             if (generation !== readerGeneration) return;
             if (evt.track.kind === 'video') {
+                trace?.videoFrames.clear();
                 // A new video track means a new session/transport (including
                 // the mid-session TCP re-negotiation): no old layer render or
                 // RTT streak carries over to it.
@@ -2205,11 +2317,8 @@ function negotiateAndConnect(generation, url, codecType) {
                 if (attachSeiTimestampReader(evt.receiver, (ts) => {
                     reportP2PDelay(ts, 'sei');
                 }, activePlaybackCodec, (frame) => {
-                    if (generation !== readerGeneration) return;
-                    startupMark(prefix + 'video-frame-received', '', trace, prefix + 'dtls-video-connected');
-                    if (frame.type === 'key') {
-                        startupMark(prefix + 'video-keyframe-received', '', trace, prefix + 'dtls-video-connected');
-                    }
+                    if (generation !== readerGeneration || evt.receiver !== seiReaderReceiver) return;
+                    recordStartupVideoFrame(frame, prefix, trace);
                 })) {
                     seiReaderReceiver = evt.receiver;
                     console.log('[SEI] abs-timestamp reader attached');
@@ -3502,6 +3611,7 @@ function updateLayerSelectUI(tracks, activeId) {
 }
 
 function stopStream() {
+    stopStartupMediaStats(startupTrace);
     closeWarmSession();
     // Close the online viewer session before tearing down the connection, so
     // the console list updates immediately instead of after the heartbeat
@@ -3794,7 +3904,8 @@ async function updateStats() {
             // own requestVideoFrameCallback (the report is once-guarded).
             if (firstFrameAt === null) {
                 firstFrameAt = Date.now();
-                startupMark('first-frame');
+                startupMark(firstFrameCallbackArmed ? 'first-frame-stats-observed' : 'first-frame',
+                    'source=stats-observation');
                 reportPlayOutcome(activePlayConfig, activePlaybackPathName || 'edge');
             }
         }
@@ -4131,6 +4242,7 @@ function closeWarmSession() {
 // only the cold start of a fresh WebRTC session pays the network's handshake
 // latency (roughly one second on IPv4 compared with sub-500ms on IPv6).
 function parkWarmSession() {
+    stopStartupMediaStats(startupTrace);
     if (streamParked) return true;
     if (!reader && !playbackRace && !activePlaybackPath) return false;
     if (!currentMediaStream || !sdkLastPlayOptions) return false;
@@ -5061,6 +5173,8 @@ class MMXControlClient {
 // new play request; a short publisher reconnect is still ridden out because a
 // successful WHEP POST resets the counter.
 const STREAM_GONE_MAX_404 = 5;
+const ICE_SERVER_CACHE_TTL_MS = 5 * 60 * 1000;
+const iceServerCache = new Map();
 class MediaMTXWebRTCReader {
   constructor(conf) {
     this.retryPause = Number(conf.retryPause) > 0 ? Number(conf.retryPause) : 2000;
@@ -5187,6 +5301,9 @@ class MediaMTXWebRTCReader {
       ? err.httpStatus : undefined;
     const message = (err && typeof err === 'object' && err.message) ? err.message : String(err);
     if (this.state === 'running') {
+      // Refresh discovery after a failed session, even when cached STUN
+      // configuration was still within its normal lifetime.
+      iceServerCache.delete(this.iceServerCacheKey);
       // Alternate transports when a session cannot connect: UDP failure ->
       // TCP (when the edge advertises a TCP listener), TCP failure -> UDP.
       // Bounded by MAX_TRANSPORT_SWITCHES so two dead transports cannot flap
@@ -5335,12 +5452,38 @@ class MediaMTXWebRTCReader {
 
   #requestICEServers() {
     this.#timing('options-start');
+    const endpoint = new URL(this.conf.url, globalThis.location?.href);
+    const auth = this.#authHeader();
+    this.iceServerCacheKey = JSON.stringify([endpoint.origin, endpoint.pathname, auth]);
+    const cached = iceServerCache.get(this.iceServerCacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      this.#timing('options-cache-hit', `age=${Date.now() - cached.createdAt}ms`);
+      this.#timing('options-ready', 'source=cache', 'options-start');
+      return Promise.resolve(cached.servers.map(server => ({ ...server, urls: [...server.urls] })));
+    }
+    iceServerCache.delete(this.iceServerCacheKey);
     return fetch(this.conf.url, {
       method: 'OPTIONS',
-      headers: { ...this.#authHeader() },
+      headers: auth,
     }).then((res) => {
-      this.#timing('options-ready', `status=${res.status}`, 'options-start');
+      this.#timing('options-ready', `source=network status=${res.status}`, 'options-start');
       const servers = MediaMTXWebRTCReader.#linkToIceServers(res.headers.get('Link'));
+      // Signed playback URLs change between plays. Reuse only public STUN
+      // discovery for the same endpoint and HTTP auth identity. TURN
+      // credentials and unsuccessful responses always need fresh discovery.
+      const cacheControl = res.headers.get('Cache-Control') || '';
+      const publicStunOnly = servers.every(server =>
+        !server.username && !server.credential && server.urls.every(url => /^stuns?:/i.test(url)));
+      const maxAge = cacheControl.match(/(?:^|,)\s*max-age=(\d+)/i);
+      const ttl = maxAge ? Math.min(ICE_SERVER_CACHE_TTL_MS, Number(maxAge[1]) * 1000) : ICE_SERVER_CACHE_TTL_MS;
+      if (res.status >= 200 && res.status < 300 && publicStunOnly &&
+          !/\bno-store\b|\bno-cache\b/i.test(cacheControl) && ttl > 0) {
+        const now = Date.now();
+        if (iceServerCache.size >= 32) iceServerCache.delete(iceServerCache.keys().next().value);
+        iceServerCache.set(this.iceServerCacheKey, {
+          servers, createdAt: now, expiresAt: now + ttl,
+        });
+      }
       // Diagnostic only: ICE gathering/connectivity is the biggest remaining
       // startup cost (see the Startup logs), and a TURN/relay candidate can
       // add several round trips. Log what ppcenter actually returned before
