@@ -240,7 +240,7 @@ Statistics come from `RTCPeerConnection.getStats()` and `requestVideoFrameCallba
 - Path: `edge-node` / `p2p`
 - `RTT (media)`: RTCP RTT of the selected ICE candidate pair (not the TimeSync RTT)
 - Loss, bitrate, resolution, active layer
-- Decoded FPS, source FPS, arrival FPS
+- Decoded FPS (the panel shows a time-weighted average of the last 5 seconds, starting after about 3 seconds of playback), source FPS, arrival FPS
 - Jitter buffer and end-to-end delay
 - Audio/video pause state
 

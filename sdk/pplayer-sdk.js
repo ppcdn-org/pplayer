@@ -903,6 +903,43 @@ let activeEdgeNodeName = '';
 let playbackRace = null;
 let playRequestAbortController = null;
 let lastStats = { videoBytes: 0, audioBytes: 0, timestamp: 0 };
+// framesPerSecond is a browser snapshot and can swing sharply at a stats
+// boundary. Average the decoded-frame counter over real elapsed time instead.
+function createDecodedFpsAverager() {
+    const samples = [];
+    let seconds = 0;
+    let frames = 0;
+    return {
+        reset() {
+            samples.length = 0;
+            seconds = 0;
+            frames = 0;
+        },
+        add(fps, sampleSeconds) {
+            if (!Number.isFinite(fps) || fps < 0 ||
+                !Number.isFinite(sampleSeconds) || sampleSeconds <= 0) {
+                this.reset();
+                return null;
+            }
+            const sample = { seconds: sampleSeconds, frames: fps * sampleSeconds };
+            samples.push(sample);
+            seconds += sample.seconds;
+            frames += sample.frames;
+            while (seconds > 5 && samples.length > 1) {
+                const oldest = samples[0];
+                const removeSeconds = Math.min(seconds - 5, oldest.seconds);
+                const removeFrames = oldest.frames * removeSeconds / oldest.seconds;
+                oldest.seconds -= removeSeconds;
+                oldest.frames -= removeFrames;
+                seconds -= removeSeconds;
+                frames -= removeFrames;
+                if (oldest.seconds <= 1e-9) samples.shift();
+            }
+            return seconds >= 3 ? frames / seconds : null;
+        },
+    };
+}
+const decodedFpsAverager = createDecodedFpsAverager();
 // Client low-FPS reporting: layer selection is server-side, but the browser is
 // the only side that sees decoded frames, so it accumulates "decoded FPS
 // stayed below the threshold" and reports a single rising edge through
@@ -1602,7 +1639,7 @@ function trackClientFpsForReport(fps, sourceFps, isVideoActive) {
         if (lowFpsSamples >= FPS_LOW_CONFIRMATIONS && !fpsLowLatched) {
             fpsLowLatched = true;
             fpsLowReportPending = true;
-            console.log(`[ABR] Decoded FPS ${fps.toFixed(1)} < ${FPS_LOW_THRESHOLD} for ${FPS_LOW_CONFIRMATIONS}s (source ${sourceFps.toFixed(1)}fps); reporting fps_low to server`);
+            console.log(`[ABR] Average decoded FPS ${fps.toFixed(1)} < ${FPS_LOW_THRESHOLD} for ${FPS_LOW_CONFIRMATIONS}s (source ${sourceFps.toFixed(1)}fps); reporting fps_low to server`);
         }
         return;
     }
@@ -2375,6 +2412,7 @@ function resetSessionState() {
         videoPacketsReceived: 0, audioPacketsReceived: 0,
         timestamp: 0,
     };
+    decodedFpsAverager.reset();
     resetLossTotals();
     catchUpController.reset();
     stallWatchdog.reset();
@@ -3519,6 +3557,7 @@ async function updateStats() {
         const now = Date.now();
         const deltaTime = (now - lastStats.timestamp) / 1000;
         if (deltaTime <= 0) return;
+        const sameVisibilityInterval = lastStats.visibilityRevision === visibilityRevision;
 
         let videoStats = null;
         let audioStats = null;
@@ -3674,9 +3713,17 @@ async function updateStats() {
             audioOnlyZeroKbpsTicks = 0;
         }
 
-        const sameVisibilityInterval = lastStats.visibilityRevision === visibilityRevision;
         lastStats.visibilityRevision = visibilityRevision;
         lastStats.timestamp = now;
+        // Use the same decoded-frame average in Stats and ABR. The per-tick
+        // decoded count remains separate for fast stall and downgrade checks.
+        let averageDecodedFps = null;
+        if (hasVideoSample && sameVisibilityInterval &&
+            !document.hidden && !videoPaused && !video.paused) {
+            averageDecodedFps = decodedFpsAverager.add(abrFps, deltaTime);
+        } else {
+            decodedFpsAverager.reset();
+        }
 
         // Video is expected to actually be decoding right now only when
         // it's not deliberately paused and the ABR engine isn't parked on
@@ -3714,7 +3761,7 @@ async function updateStats() {
             }
         }
         if (firstFrameDecoded) {
-            trackClientFpsForReport(fps, sourceFps, videoActiveForAbr);
+            trackClientFpsForReport(averageDecodedFps, sourceFps, videoActiveForAbr);
             stallWatchdog.update(videoKbps, fps, videoActiveForAbr);
         }
 
@@ -3779,8 +3826,7 @@ async function updateStats() {
             audioKbps,
             incomingKbps,
             fps: abrFps,
-            statsFps: Number.isFinite(videoStats?.framesPerSecond)
-                ? videoStats.framesPerSecond : null,
+            statsFps: averageDecodedFps,
             sourceFps,
             sampleSeconds: deltaTime,
             lossPct: videoLossPct,
@@ -3838,7 +3884,7 @@ async function updateStats() {
                 'Codec': vCodec, // [display]
                 'Resolution': `${displayW}x${displayH}`,
                 'Recv Bitrate': `${videoKbps.toFixed(0)} kbps`,
-                'FPS': fps.toFixed(1)
+                'FPS (5s avg)': averageDecodedFps === null ? '--' : averageDecodedFps.toFixed(1)
             });
         }
 
@@ -3915,7 +3961,7 @@ async function updateStats() {
         // ── LATENCY_REPORT: send e2e metrics to server every second ──
         if (controlClient && controlClient.ws && controlClient.ws.readyState === WebSocket.OPEN) {
             const loss = currentPacketLoss;
-            const fpsVal = videoStats?.framesPerSecond || 0;
+            const fpsVal = averageDecodedFps ?? (videoStats?.framesPerSecond || 0);
             // fps_low is a one-shot rising edge: the client accumulates the
             // low-FPS condition and reports it once, then waits for recovery.
             const fpsLowReport = fpsLowReportPending;

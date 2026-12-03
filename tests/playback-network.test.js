@@ -12,6 +12,22 @@ function readSection(start, end) {
     return sdk.slice(from, to);
 }
 
+test('decoded FPS averages real frame counts over the recent stats intervals', () => {
+    const makeAverager = runInNewContext(`
+        ${readSection('function createDecodedFpsAverager()', 'const decodedFpsAverager')}
+        createDecodedFpsAverager;
+    `);
+    const average = makeAverager();
+    assert.equal(average.add(30, 2), null); // Wait for enough playback time.
+    assert.equal(average.add(15, 1), 25); // 75 frames over 3 seconds.
+    assert.equal(average.add(30, 1), 26.25);
+    assert.equal(average.add(2, 1), 21.4); // A real slow interval remains visible.
+    assert.equal(average.add(30, 1), 21.4); // Oldest second rolls out of the 5s window.
+    average.reset(); // Reconnect or visibility boundary must drop old samples.
+    assert.equal(average.add(30, 1), null);
+    assert.equal(average.add(30, 2), 30);
+});
+
 function playbackPolicy(search = '') {
     return runInNewContext(`
         ${readSection('const DEFAULT_TCP_FALLBACK_RTT_MS', 'const P2P_UNAVAILABLE_TTL_MS')}
