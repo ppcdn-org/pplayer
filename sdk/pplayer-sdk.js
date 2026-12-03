@@ -486,8 +486,8 @@ const TOKEN_CACHE_MARGIN_MS = 30000;
 const viewerTokenCache = new Map();
 const p2pUnavailableUntil = new Map();
 let natProbeGraceMs = DEFAULT_NAT_PROBE_GRACE_MS;
-let startupStartedAt = 0;
-const startupMarks = new Map();
+let startupSequence = 0;
+let startupTrace = null;
 
 function sdkConfig() {
     if (typeof window === 'undefined') return {};
@@ -527,19 +527,28 @@ function clampTcpFallbackRtt(value) {
 })();
 
 function startupBegin() {
-    startupStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    startupMarks.clear();
+    startupTrace = {
+        id: ++startupSequence,
+        startedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+        marks: new Map(),
+        peerCount: 0,
+        finished: false,
+    };
+    return startupTrace;
 }
 
-function startupMark(name, extra = '') {
-    if (!startupStartedAt || startupMarks.has(name)) return;
+function startupMark(name, extra = '', trace = startupTrace, since = '') {
+    if (!trace || trace !== startupTrace || trace.finished || trace.marks.has(name)) return;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const elapsed = now - startupStartedAt;
-    startupMarks.set(name, elapsed);
-    console.log(`[Startup] ${name} +${Math.round(elapsed)}ms${extra ? ` ${extra}` : ''}`);
+    const elapsed = now - trace.startedAt;
+    const start = trace.marks.get(since);
+    const duration = start === undefined ? '' : ` duration=${Math.round(elapsed - start)}ms since=${since}`;
+    trace.marks.set(name, elapsed);
+    console.log(`[Startup] ${name} +${Math.round(elapsed)}ms (run=${trace.id}${duration})${extra ? ` ${extra}` : ''}`);
     if (name === 'first-frame') {
-        const parts = [...startupMarks.entries()].map(([key, value]) => `${key}=${Math.round(value)}ms`);
-        console.log(`[Startup] total ${Math.round(elapsed)}ms (${parts.join(', ')})`);
+        trace.finished = true;
+        const parts = [...trace.marks.entries()].map(([key, value]) => `${key}=${Math.round(value)}ms`);
+        console.log(`[Startup] total ${Math.round(elapsed)}ms (run=${trace.id}, ${parts.join(', ')})`);
     }
 }
 
@@ -1284,12 +1293,15 @@ function armFirstVideoFrameCallback(generation) {
     if (firstFrameCallbackArmed) return;
     if (typeof video.requestVideoFrameCallback !== 'function') return;
     firstFrameCallbackArmed = true;
-    video.requestVideoFrameCallback(() => {
+    const trace = startupTrace;
+    video.requestVideoFrameCallback((now, metadata = {}) => {
         if (generation !== readerGeneration) return;
         lastVideoPlaybackPeer = playbackPeer();
         if (firstFrameAt === null) {
             firstFrameAt = Date.now();
-            startupMark('first-frame');
+            const decode = Number.isFinite(metadata.processingDuration)
+                ? `decoder-processing=${(metadata.processingDuration * 1000).toFixed(1)}ms` : '';
+            startupMark('first-frame', decode, trace, 'media-attached');
             reportPlayOutcome(activePlayConfig, activePlaybackPathName || 'edge');
         }
     });
@@ -1300,6 +1312,7 @@ function attachEdgeMedia(stream, generation) {
     if (generation !== readerGeneration || !stream) return;
     pendingEdgeMediaStream = null;
     attachPlaybackMedia(stream);
+    startupMark('media-attached', '', startupTrace, 'pc-connected');
     armFirstVideoFrameCallback(generation);
 }
 
@@ -2138,6 +2151,8 @@ async function handleEdgeAuthRejected(generation, err) {
 function negotiateAndConnect(generation, url, codecType) {
     url = withInitialHeight(url);
     updatePlaybackCodecStatus(codecType);
+    const trace = startupTrace;
+    const peerNumber = trace ? ++trace.peerCount : 0;
 
     reader = new MediaMTXWebRTCReader({
         url: url,
@@ -2148,6 +2163,10 @@ function negotiateAndConnect(generation, url, codecType) {
         // transform - and it DOES consume it, so enabling it here is safe. See
         // ppplayer.mjs's encodedInsertableStreams comment.
         insertableStreams: true,
+        onTiming: (name, extra, since, attempt) => {
+            const prefix = `peer${peerNumber}.attempt${attempt}.`;
+            startupMark(prefix + name, extra, trace, since ? prefix + since : '');
+        },
         // Check the ICE RTT as soon as ICE is connected (before DTLS) so a
         // slow UDP path can be replaced by TCP earlier.
         onICEConnected: (pc) => maybeEarlyTcpFallback(pc, generation),
@@ -2182,9 +2201,16 @@ function negotiateAndConnect(generation, url, codecType) {
                 }
             }
             if (evt.track.kind === 'video' && evt.receiver && evt.receiver !== seiReaderReceiver) {
+                const prefix = `peer${peerNumber}.attempt${reader.timingAttempt}.`;
                 if (attachSeiTimestampReader(evt.receiver, (ts) => {
                     reportP2PDelay(ts, 'sei');
-                }, activePlaybackCodec)) {
+                }, activePlaybackCodec, (frame) => {
+                    if (generation !== readerGeneration) return;
+                    startupMark(prefix + 'video-frame-received', '', trace, prefix + 'dtls-video-connected');
+                    if (frame.type === 'key') {
+                        startupMark(prefix + 'video-keyframe-received', '', trace, prefix + 'dtls-video-connected');
+                    }
+                })) {
                     seiReaderReceiver = evt.receiver;
                     console.log('[SEI] abs-timestamp reader attached');
                 }
@@ -2360,11 +2386,14 @@ function maybeEarlyTcpFallback(pc, generation) {
 
 function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) {
     const pc = reader.pc;
+    const trace = startupTrace;
     const open = () => {
         if (generation !== readerGeneration || reader !== activePlaybackPath) return;
-        startupMark('pc-connected');
+        startupMark('pc-connected', '', trace);
+        startupMark('selected-pair-check-start', '', trace);
         logSelectedCandidatePair(pc).then((selected) => {
             if (generation !== readerGeneration || reader !== activePlaybackPath || reader.pc !== pc) return;
+            startupMark('selected-pair-check-ready', '', trace, 'selected-pair-check-start');
             if (retryStartupOverTcp(reader, selected)) return;
             edgeMediaAttachAllowed = true;
             if (pendingEdgeMediaStream) attachEdgeMedia(pendingEdgeMediaStream, generation);
@@ -2456,7 +2485,7 @@ function showLinkNotice(message) {
 // ?url= parameters still in the query string. The automatic start on page open
 // passes false so a shared link keeps its precedence.
 async function startStream(forceManual = false) {
-    startupBegin();
+    const trace = startupBegin();
     stopStream();
     const generation = ++readerGeneration;
     edgeAuthRefreshed = false;
@@ -2532,7 +2561,7 @@ async function startStream(forceManual = false) {
         try {
             const token = await mintViewerToken(ppcenter, appId, streamName);
             const { txTime, txSecret } = token;
-            startupMark('token', token.cached ? '(cached)' : '(minted)');
+            startupMark('token', token.cached ? '(cached)' : '(minted)', trace);
             if (generation !== readerGeneration) return;
             startTimeSync(ppcenter);
             await startFromPpcenter({
@@ -2547,7 +2576,7 @@ async function startStream(forceManual = false) {
     }
 
     if (playConfig) {
-        startupMark('token', '(provided)');
+        startupMark('token', '(provided)', trace);
         startTimeSync(playConfig.ppcenter);
         await startFromPpcenter(playConfig, generation);
         return;
@@ -2591,7 +2620,7 @@ async function startDirectWhepUrl(rawUrl, generation, ppcenter) {
         try {
             const token = await mintViewerToken(ppcenter, appId, streamName);
             const { txTime, txSecret } = token;
-            startupMark('token', token.cached ? '(cached)' : '(minted)');
+            startupMark('token', token.cached ? '(cached)' : '(minted)', trace);
             if (generation !== readerGeneration) return;
             activePlayConfig = {
                 ppcenter, appId, streamName, txTime, txSecret,
@@ -2669,6 +2698,7 @@ function startTimeSync(ppcenter) {
 // gather half can therefore be started before the viewer token is even minted,
 // which the bare-page path does to overlap the two - see startStream.
 async function startFromPpcenter(playConfig, generation, { natGatherPromise = null, natProbeStartedAt = 0 } = {}) {
+    const trace = startupTrace;
     const cfg = sdkConfig();
     if (cfg.natProbeGraceMs !== undefined) natProbeGraceMs = clampNatProbeGrace(cfg.natProbeGraceMs);
     playOutcomeReported = false; // one connection report per play
@@ -2690,7 +2720,7 @@ async function startFromPpcenter(playConfig, generation, { natGatherPromise = nu
     const wantP2P = shouldAttemptP2P(playConfig.appId, playConfig.streamName, manualStream?.codec);
     let natProbeId = null;
     if (!wantP2P) {
-        startupMark('nat-probe', p2pKnownUnavailable ? '(skipped: p2p unavailable)' : '(skipped)');
+        startupMark('nat-probe', p2pKnownUnavailable ? '(skipped: p2p unavailable)' : '(skipped)', trace);
         if (p2pKnownUnavailable) {
             console.log('[P2P] known unavailable for this stream; requesting edge-only without NAT probe');
         }
@@ -2741,7 +2771,7 @@ async function startFromPpcenter(playConfig, generation, { natGatherPromise = nu
         });
         const grace = new Promise((resolve) => setTimeout(() => resolve(null), natProbeGraceMs));
         natProbeId = await Promise.race([probePromise, grace]);
-        startupMark('nat-probe', natProbeId ? '(ready)' : '(timeout)');
+        startupMark('nat-probe', natProbeId ? '(ready)' : '(timeout)', trace);
         if (!natProbeId) {
             console.log(`[P2P] NAT probe still pending after the ${natProbeGraceMs}ms grace window; requesting playback without it`);
         }
@@ -2751,6 +2781,7 @@ async function startFromPpcenter(playConfig, generation, { natGatherPromise = nu
     const abortController = new AbortController();
     playRequestAbortController = abortController;
     try {
+        startupMark('decision-request-start', '', trace);
         const decision = await requestPlayDecisionWithRetry(playConfig, {
             signal: abortController.signal,
             natProbeId,
@@ -2775,7 +2806,7 @@ async function startFromPpcenter(playConfig, generation, { natGatherPromise = nu
             (decision.reason ? `, reason=${decision.reason}` : '') +
             (decision.publisherNat ? `, publisherNat=${decision.publisherNat}` : '') +
             (decision.playerNat ? `, playerNat=${decision.playerNat}` : ''));
-        startupMark('decision', `(mode=${decision.mode})`);
+        startupMark('decision', `(mode=${decision.mode})`, trace, 'decision-request-start');
         noteP2PDecision(playConfig, decision);
         playOutcomeCondition = {
             reason: decision.reason,
@@ -2809,8 +2840,11 @@ async function startFromPpcenter(playConfig, generation, { natGatherPromise = nu
 async function startDirectStream(edgeStreamUrl, generation) {
     statsContainer.innerHTML = '<div style="color: #00bcd4; text-align: center;">Connecting WHEP...</div>';
 
+    const trace = startupTrace;
+    startupMark('codec-wait-start', '', trace);
     const { url, codecType } = await resolveEdgeWhepUrl(edgeStreamUrl);
     if (generation !== readerGeneration) return; // superseded while awaiting codec detection
+    startupMark('codec-ready', '', trace, 'codec-wait-start');
     codecPathFallback = true;
     negotiateAndConnect(generation, url, codecType);
 
@@ -3094,9 +3128,12 @@ function initControlClient(whepUrl, sessionId) {
     if (abrEngine && typeof abrEngine.beginSession === 'function') {
         abrEngine.beginSession();
     }
+    const trace = startupTrace;
+    startupMark('control-ws-start', '', trace, 'pc-connected');
     controlClient = new MMXControlClient(whepUrl, sessionId, {
 		onMediaState: updateMediaState,
         onConnected: () => {
+            startupMark('control-ws-connected', '', trace, 'control-ws-start');
             wsStatusDot.classList.remove('ws-disconnected');
             wsStatusDot.classList.add('ws-connected');
             layerSelect.disabled = false;
@@ -3121,6 +3158,7 @@ function initControlClient(whepUrl, sessionId) {
             console.warn('[WS] Control channel lost its session; waiting for WHEP to re-negotiate with a new session_id');
         },
         onTracksInfo: (tracks, activeId) => {
+            startupMark('control-tracks-ready', '', trace, 'control-ws-start');
             console.log("[UI] Received Tracks Info:", tracks);
             
             // [Key fix] Pass the real video width to the ABR engine to detect the actual initial layer
@@ -4236,7 +4274,7 @@ function tryReuseWarmSession(opts) {
 
 async function apiPlay(input = {}) {
     const opts = normalizeSdkPlayOptions(input);
-    startupBegin();
+    const trace = startupBegin();
     const cfg = sdkConfig();
     if (opts.natProbe !== undefined) cfg.natProbe = opts.natProbe !== false;
     if (opts.natProbeGraceMs !== undefined) cfg.natProbeGraceMs = clampNatProbeGrace(opts.natProbeGraceMs);
@@ -4307,7 +4345,7 @@ async function apiPlay(input = {}) {
             ({ txTime, txSecret } = token);
             tokenCached = !!token.cached;
         }
-        startupMark('token', tokenProvided ? '(provided)' : (tokenCached ? '(cached)' : '(minted)'));
+        startupMark('token', tokenProvided ? '(provided)' : (tokenCached ? '(cached)' : '(minted)'), trace);
         if (generation !== readerGeneration) return false;
         startTimeSync(ppcenter);
         await startFromPpcenter({
@@ -5051,6 +5089,7 @@ class MediaMTXWebRTCReader {
     // Consecutive WHEP 404s; see STREAM_GONE_MAX_404.
     this.notFoundAttempts = 0;
     this.nonAdvertisedCodecs = [];
+    this.timingAttempt = 0;
     this.#getNonAdvertisedCodecs();
   }
 
@@ -5238,6 +5277,10 @@ class MediaMTXWebRTCReader {
   }
 
   #start() {
+    this.timingAttempt++;
+    this.timingPatchCount = 0;
+    this.timedDtlsTransports = new WeakSet();
+    this.#timing('attempt-start', this.forceTcp ? 'transport=tcp' : 'transport=udp');
     this.#requestICEServers()
       .then((iceServers) => this.#setupPeerConnection(iceServers))
       .then((offer) => this.#sendOffer(offer))
@@ -5259,6 +5302,31 @@ class MediaMTXWebRTCReader {
       });
   }
 
+  #timing(name, extra = '', since = '') {
+    if (this.state !== 'running') return;
+    try {
+      this.conf.onTiming?.(name, extra, since, this.timingAttempt);
+    } catch { /* Diagnostics must never interrupt playback. */ }
+  }
+
+  #observeDtlsTransports() {
+    if (!this.conf.onTiming) return;
+    const pc = this.pc;
+    for (const transceiver of pc.getTransceivers()) {
+      const transport = transceiver.receiver?.transport;
+      if (!transport || this.timedDtlsTransports.has(transport)) continue;
+      this.timedDtlsTransports.add(transport);
+      const name = 'dtls-' + transceiver.receiver.track.kind;
+      const report = () => {
+        if (this.pc !== pc) return;
+        this.#timing(name + '-' + transport.state, '',
+          transport.state === 'connected' ? name + '-connecting' : '');
+      };
+      transport.addEventListener('statechange', report);
+      report();
+    }
+  }
+
   #authHeader() {
     if (this.conf.user) return {'Authorization': `Basic ${btoa(`${this.conf.user}:${this.conf.pass}`)}`};
     if (this.conf.token) return {'Authorization': `Bearer ${this.conf.token}`};
@@ -5266,10 +5334,12 @@ class MediaMTXWebRTCReader {
   }
 
   #requestICEServers() {
+    this.#timing('options-start');
     return fetch(this.conf.url, {
       method: 'OPTIONS',
       headers: { ...this.#authHeader() },
     }).then((res) => {
+      this.#timing('options-ready', `status=${res.status}`, 'options-start');
       const servers = MediaMTXWebRTCReader.#linkToIceServers(res.headers.get('Link'));
       // Diagnostic only: ICE gathering/connectivity is the biggest remaining
       // startup cost (see the Startup logs), and a TURN/relay candidate can
@@ -5305,6 +5375,7 @@ class MediaMTXWebRTCReader {
       // createEncodedStreams). The race path leaves it off and decodes normally.
       encodedInsertableStreams: this.conf.insertableStreams === true,
     });
+    this.#timing('pc-created', '', 'options-ready');
 
     const direction = 'recvonly';
     const videoTransceiver = this.pc.addTransceiver('video', { direction });
@@ -5316,16 +5387,24 @@ class MediaMTXWebRTCReader {
     // therefore restart over TCP before paying the UDP DTLS handshake.
     this.pc.oniceconnectionstatechange = () => {
       const state = this.pc ? this.pc.iceConnectionState : '';
+      this.#timing('ice-' + state, '',
+        state === 'connected' || state === 'completed' ? 'ice-checking' : '');
       if ((state === 'connected' || state === 'completed') &&
           typeof this.conf.onICEConnected === 'function') {
         try { this.conf.onICEConnected(this.pc); } catch (e) { /* ignore */ }
       }
     };
+    this.pc.onicegatheringstatechange = () => {
+      const state = this.pc ? this.pc.iceGatheringState : '';
+      this.#timing('gathering-' + state, '', state === 'complete' ? 'gathering-gathering' : '');
+    };
     this.pc.onconnectionstatechange = () => this.#onConnectionState();
     this.pc.ontrack = (evt) => this.#onTrack(evt);
 
+    this.#timing('offer-start');
     return this.pc.createOffer()
       .then((offer) => {
+        this.#timing('offer-ready', '', 'offer-start');
         let sdp = offer.sdp;
         if (this.conf.maxBitrate) {
             sdp = MediaMTXWebRTCReader.#limitBandwidth(sdp, this.conf.maxBitrate);
@@ -5338,7 +5417,12 @@ class MediaMTXWebRTCReader {
 
         this.offerData = MediaMTXWebRTCReader.#parseOffer(sdp);
         const modifiedOffer = new RTCSessionDescription({ type: 'offer', sdp: sdp });
-        return this.pc.setLocalDescription(modifiedOffer).then(() => sdp);
+        this.#timing('local-description-start');
+        return this.pc.setLocalDescription(modifiedOffer).then(() => {
+          this.#timing('local-description-ready', '', 'local-description-start');
+          this.#observeDtlsTransports();
+          return sdp;
+        });
       });
   }
 
@@ -5367,11 +5451,13 @@ class MediaMTXWebRTCReader {
 
   #sendOffer(offer) {
     if (this.state !== 'running') throw new Error('closed');
+    this.#timing('post-start');
     return fetch(this.conf.url, {
       method: 'POST',
       headers: { ...this.#authHeader(), 'Content-Type': 'application/sdp' },
       body: offer,
     }).then((res) => {
+      this.#timing('post-headers', `status=${res.status}`, 'post-start');
       if (res.status !== 201) return res.text().then(body => {
         const err = new Error(`bad status code ${res.status}: ${body}`);
         err.httpStatus = res.status;
@@ -5396,7 +5482,10 @@ class MediaMTXWebRTCReader {
         this.#sendLocalCandidates(this.queuedCandidates);
         this.queuedCandidates = [];
       }
-      return res.text();
+      return res.text().then((answer) => {
+        this.#timing('answer-received', '', 'post-start');
+        return answer;
+      });
     });
   }
 
@@ -5421,7 +5510,11 @@ class MediaMTXWebRTCReader {
     } else {
       sdp = preferUdpSdp(original, 'ICE');
     }
-    return this.pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp }));
+    this.#timing('remote-description-start');
+    return this.pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp })).then(() => {
+      this.#timing('remote-description-ready', '', 'remote-description-start');
+      this.#observeDtlsTransports();
+    });
   }
 
   canSwitchTransport() {
@@ -5479,6 +5572,8 @@ class MediaMTXWebRTCReader {
   #onLocalCandidate(evt) {
     if (this.state !== 'running') return;
     if (evt.candidate !== null) {
+      this.#timing('candidate-' + (evt.candidate.type || 'unknown'),
+        `protocol=${evt.candidate.protocol || 'unknown'}`, 'local-description-start');
       // Local TCP candidates are still sent: they are only pairable when the
       // answer had no UDP candidate and its TCP candidates were kept.
       if (this.sessionUrl === null) {
@@ -5490,10 +5585,14 @@ class MediaMTXWebRTCReader {
   }
 
   #sendLocalCandidates(candidates) {
+    const name = 'candidate-patch' + ++this.timingPatchCount;
+    this.#timing(name + '-start', `count=${candidates.length}`);
     fetch(this.sessionUrl, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/trickle-ice-sdpfrag', 'If-Match': '*' },
       body: MediaMTXWebRTCReader.#generateSdpFragment(this.offerData, candidates),
+    }).then((res) => {
+        this.#timing(name + '-response', `status=${res.status}`, name + '-start');
     }).catch((err) => {
         console.warn("Candidate patch failed:", err);
     });
@@ -5501,6 +5600,9 @@ class MediaMTXWebRTCReader {
 
   #onConnectionState() {
     if (this.state !== 'running') return;
+    this.#timing('pc-' + this.pc.connectionState, '',
+      this.pc.connectionState === 'connected' ? 'remote-description-ready' : '');
+    this.#observeDtlsTransports();
     if (this.pc.connectionState === 'connected') {
       // This transport just worked; make the next connection start with it.
       // forceTcp matches the SDP actually applied by #setAnswer (the answer
@@ -5526,6 +5628,8 @@ class MediaMTXWebRTCReader {
 
   #onTrack(evt) {
     if (this.state !== 'running') return;
+    this.#timing('track-' + evt.track.kind);
+    this.#observeDtlsTransports();
     if (this.conf.onTrack !== undefined) this.conf.onTrack(evt);
   }
 }
@@ -6415,7 +6519,7 @@ function findObsAbsTimestamp(data, codec) {
 // ".../hevc/whep") this receiver's track came from and must pass the
 // matching value, since the two codecs' NAL framing differs (see
 // findObsAbsTimestamp above).
-function attachSeiTimestampReader(receiver, onTimestamp, codec) {
+function attachSeiTimestampReader(receiver, onTimestamp, codec, onFrame) {
     if (!receiver || typeof receiver.createEncodedStreams !== 'function') return false;
 
     const resolvedCodec = codec === 'hevc' ? 'hevc' : 'h264';
@@ -6430,6 +6534,9 @@ function attachSeiTimestampReader(receiver, onTimestamp, codec) {
 
     const transform = new TransformStream({
         transform(frame, controller) {
+            try {
+                onFrame?.(frame);
+            } catch { /* Keep timestamp parsing independent of diagnostics. */ }
             try {
                 const ts = findObsAbsTimestamp(new Uint8Array(frame.data), resolvedCodec);
                 if (ts !== null) onTimestamp(ts);
