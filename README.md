@@ -94,6 +94,8 @@ Page controls:
 | `debug` | Enables detailed ICE/P2P/SDP debug logs |
 | `p2ptrial=1` | Allows a visible P2P trial/fallback path (debug) |
 | `p2psei=0` | Disables SEI timestamp reading on P2P |
+| `telemetry` | `0`/`false` disables client telemetry upload |
+| `telemetryUrl` | ppstat batch ingest URL, e.g. `https://stat.example.com/v1/telemetry/events` |
 
 ## SDK usage
 
@@ -232,6 +234,25 @@ ABR decisions run entirely in the client using WebRTC receive statistics (loss, 
 - While the page is hidden, hidden time is not counted as a video stall. The shared media element is not paused, so audio can continue in the background.
 - When the page becomes visible again, the browser/playback path resumes rendering. Heavy lag or a P2P disconnect can trigger audio-only or an edge fallback.
 - Audio-only fallback shows the last frame as a cover so the player area does not go black.
+
+## Telemetry
+
+pplayer can upload versioned QoE events to the independent **ppstat** service
+(`POST /v1/telemetry/events` in the `ppstat` repository). Uploads are batched
+off the playback path and disabled unless `telemetryUrl` is configured.
+
+Events emitted in v1: `session_start`, `first_frame`, `session_stop`,
+`abr_switch`, `rebuffer`, `audio_only`, and `ice_transport`. The event contract
+is documented in `ppstat/docs/telemetry-spec.md`.
+
+```js
+const player = await PPPlayer.create({
+  container: '#player',
+  telemetryUrl: 'https://stat.example.com/v1/telemetry/events',
+});
+```
+
+or use `?telemetryUrl=...`; `?telemetry=0` disables it.
 
 ## Statistics panel
 

@@ -191,6 +191,8 @@ class PPPlayer {
         ...(this.options.natProbe !== undefined ? { natProbe: this.options.natProbe } : {}),
         ...(this.options.natProbeGraceMs !== undefined ? { natProbeGraceMs: this.options.natProbeGraceMs } : {}),
         ...(this.options.tokenCache !== undefined ? { tokenCache: this.options.tokenCache } : {}),
+        ...(this.options.telemetry !== undefined ? { telemetry: this.options.telemetry } : {}),
+        ...(this.options.telemetryUrl ? { telemetryUrl: this.options.telemetryUrl } : {}),
       },
     });
     __require("/main.js");
@@ -525,6 +527,12 @@ function clampTcpFallbackRtt(value) {
     }
     if (params.get('tcpFallbackRttMs') !== null) {
         cfg.tcpFallbackRttMs = clampTcpFallbackRtt(params.get('tcpFallbackRttMs'));
+    }
+    if (params.get('telemetry') !== null) {
+        cfg.telemetry = params.get('telemetry') !== '0' && params.get('telemetry') !== 'false';
+    }
+    if (params.get('telemetryUrl')) {
+        cfg.telemetryUrl = params.get('telemetryUrl');
     }
 })();
 
@@ -1386,7 +1394,10 @@ function reportPlayOutcome(playConfig, path, { isOK = true, reason = '' } = {}) 
     // A successful outcome means playback started: open the viewer session so
     // the console can list it as online (see startPlaySession). Pass the same
     // video-load time the outcome reports.
-    if (isOK) startPlaySession(playConfig, path, costTime);
+    if (isOK) {
+        startPlaySession(playConfig, path, costTime);
+        emitTelemetry('first_frame', { path, costTimeMs: costTime });
+    }
 }
 
 // Marks firstFrameAt at the first frame the browser actually presents, instead
@@ -1534,6 +1545,123 @@ let playSessionHeartbeatTimer = null;
 // playback has settled (see startPlaySession's heartbeat).
 let playSessionStartedAt = 0;
 
+// ── Versioned client telemetry (ppstat) ──────────────────────────────────
+// Events are queued and uploaded in small batches off the playback critical
+// path. The endpoint is deliberately opt-in: set telemetryUrl (query, SDK
+// option, or window.pplayer.config) to the ppstat ingest URL.
+const TELEMETRY_SCHEMA_VERSION = 1;
+const TELEMETRY_BATCH_SIZE = 20;
+const TELEMETRY_FLUSH_MS = 5000;
+const TELEMETRY_MAX_QUEUE = 200;
+const TELEMETRY_CLIENT_KEY = 'pplayer.telemetryClientId';
+let telemetryQueue = [];
+let telemetryFlushTimer = null;
+let telemetryClientIdCache = null;
+
+function telemetryEnabled() {
+    return sdkConfig().telemetry !== false;
+}
+
+function telemetryClientId() {
+    if (telemetryClientIdCache) return telemetryClientIdCache;
+    try {
+        const stored = localStorage.getItem(TELEMETRY_CLIENT_KEY);
+        if (stored) {
+            telemetryClientIdCache = stored;
+            return stored;
+        }
+    } catch { /* storage disabled */ }
+    telemetryClientIdCache = globalThis.crypto?.randomUUID
+        ? crypto.randomUUID()
+        : `client-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    try { localStorage.setItem(TELEMETRY_CLIENT_KEY, telemetryClientIdCache); } catch { /* ignore */ }
+    return telemetryClientIdCache;
+}
+
+function telemetryEndpoint() {
+    if (!telemetryEnabled()) return null;
+    const configured = sdkConfig().telemetryUrl;
+    return configured ? String(configured) : null;
+}
+
+function emitTelemetry(eventType, properties = {}) {
+    if (!telemetryEnabled() || !activePlayConfig || !telemetryEndpoint()) return;
+    const event = {
+        eventId: globalThis.crypto?.randomUUID
+            ? crypto.randomUUID()
+            : `evt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+        eventType: String(eventType || '').slice(0, 64),
+        schemaVersion: TELEMETRY_SCHEMA_VERSION,
+        occurredAt: new Date().toISOString(),
+        path: activePlaybackPathName || 'edge',
+        properties: properties && typeof properties === 'object' ? properties : {},
+    };
+    if (!event.eventType) return;
+    telemetryQueue.push(event);
+    if (telemetryQueue.length > TELEMETRY_MAX_QUEUE) {
+        telemetryQueue.splice(0, telemetryQueue.length - TELEMETRY_MAX_QUEUE);
+    }
+    if (telemetryQueue.length >= TELEMETRY_BATCH_SIZE) {
+        flushTelemetry();
+        return;
+    }
+    if (telemetryFlushTimer === null) {
+        telemetryFlushTimer = setTimeout(() => {
+            telemetryFlushTimer = null;
+            flushTelemetry();
+        }, TELEMETRY_FLUSH_MS);
+    }
+}
+
+function requeueTelemetry(events) {
+    if (!events.length) return;
+    telemetryQueue = events.concat(telemetryQueue).slice(-TELEMETRY_MAX_QUEUE);
+    if (telemetryFlushTimer === null && telemetryQueue.length) {
+        telemetryFlushTimer = setTimeout(() => {
+            telemetryFlushTimer = null;
+            flushTelemetry();
+        }, TELEMETRY_FLUSH_MS);
+    }
+}
+
+function flushTelemetry({ beacon = false, all = false } = {}) {
+    if (telemetryFlushTimer !== null) {
+        clearTimeout(telemetryFlushTimer);
+        telemetryFlushTimer = null;
+    }
+    if (!telemetryQueue.length) return;
+    const endpoint = telemetryEndpoint();
+    if (!endpoint || !activePlayConfig) {
+        telemetryQueue = [];
+        return;
+    }
+    const events = telemetryQueue.splice(0, all ? telemetryQueue.length : TELEMETRY_BATCH_SIZE);
+    const payload = JSON.stringify({
+        ...playSessionAuthFields(activePlayConfig),
+        sessionId: playSessionId || telemetryClientId(),
+        clientId: telemetryClientId(),
+        events,
+    });
+    if (beacon && typeof navigator !== 'undefined' && navigator.sendBeacon) {
+        try {
+            navigator.sendBeacon(endpoint, new Blob([payload], { type: 'text/plain' }));
+        } catch { /* best-effort */ }
+        return;
+    }
+    try {
+        fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            keepalive: true,
+            body: payload,
+        }).then((res) => {
+            if (res.status >= 500) requeueTelemetry(events);
+        }).catch(() => requeueTelemetry(events));
+    } catch {
+        requeueTelemetry(events);
+    }
+}
+
 function playSessionAuthFields(playConfig) {
     return {
         appId: playConfig.appId,
@@ -1576,6 +1704,11 @@ function startPlaySession(playConfig, path, costTimeMs = 0) {
         qualityLevel: currentQualityLevel(),
         costTime: costTimeMs > 0 ? costTimeMs : undefined,
     });
+    emitTelemetry('session_start', {
+        path,
+        costTimeMs: costTimeMs > 0 ? costTimeMs : 0,
+        qualityLevel: currentQualityLevel(),
+    });
     playSessionStartedAt = Date.now();
     if (playSessionHeartbeatTimer) clearInterval(playSessionHeartbeatTimer);
     playSessionHeartbeatTimer = setInterval(() => {
@@ -1610,6 +1743,11 @@ function stopPlaySession(reason = 'client_stopped', { beacon = false } = {}) {
         playSessionHeartbeatTimer = null;
     }
     if (playSessionId && activePlayConfig) {
+        emitTelemetry('session_stop', {
+            endReason: reason,
+            lagCount: lagTracker.count,
+            lagDurationMs: Math.round(lagTracker.durationMs),
+        });
         postPlaySession('/v1/play/session/stop', {
             sessionId: playSessionId,
             ...playSessionAuthFields(activePlayConfig),
@@ -1618,6 +1756,7 @@ function stopPlaySession(reason = 'client_stopped', { beacon = false } = {}) {
             lagDurationMs: Math.round(lagTracker.durationMs),
         }, { beacon });
     }
+    flushTelemetry({ beacon, all: true });
     playSessionId = null;
     playSessionStartedAt = 0;
 }
@@ -1688,6 +1827,7 @@ function switchMediaTrack(trackId, reason) {
         videoPaused = true;
         abrEngine.notifyLayerSwitched(trackId);
         previousTrackType = 'audio';
+        emitTelemetry('audio_only', { reason, from: lastVideoTrackId });
         return;
     }
     // A device cap (low battery -> 720p) applies to manual picks and initial
@@ -1908,6 +2048,11 @@ video.addEventListener('playing', () => {
     }
     if (lagTracker.endStall()) {
         console.log(`[Lag] Rebuffering: ${lagTracker.count} event(s), ${Math.round(lagTracker.durationMs)} ms total`);
+        emitTelemetry('rebuffer', {
+            count: lagTracker.count,
+            durationMs: Math.round(lagTracker.durationMs),
+            path: activePlaybackPathName || 'edge',
+        });
     }
 });
 
@@ -2459,6 +2604,16 @@ function logSelectedCandidatePair(pc) {
             remote: label(remote),
             currentRoundTripTimeMs: rttMs,
         });
+        if (typeof emitTelemetry === 'function') {
+            try {
+                emitTelemetry('ice_transport', {
+                    protocol,
+                    rttMs: rttMs ?? 0,
+                    incomingBps: Number(pair.availableIncomingBitrate) || 0,
+                    path: activePlaybackPathName || 'edge',
+                });
+            } catch { /* telemetry must never break stats */ }
+        }
         return { rttMs, protocol, incomingBps: pair.availableIncomingBitrate };
     }).catch(() => null);
 }
@@ -4006,7 +4161,19 @@ async function updateStats() {
                     if (abrDecision.decision === 'downgrade') {
                         abrDowngradeAt = performance.now();
                     }
+                    const abrFrom = abrEngine.currentTrackId;
                     switchMediaTrack(abrDecision.targetTrackId, ABR_REASON_AUTO_BANDWIDTH);
+                    emitTelemetry('abr_switch', {
+                        from: abrFrom,
+                        to: abrDecision.targetTrackId,
+                        decision: abrDecision.decision,
+                        reason: abrDecision.reason,
+                        rttMs: rttMs ?? 0,
+                        lossPct: videoLossPct,
+                        fps: abrFps,
+                        sourceFps,
+                        incomingKbps,
+                    });
                 }
             }
         }
