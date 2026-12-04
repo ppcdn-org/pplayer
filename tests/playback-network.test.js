@@ -132,7 +132,7 @@ function heavyLagFixture(connectionState = 'connected') {
         firstFrameDecoded: true, videoPaused: false, audioPaused: false, streamParked: false,
         currentMediaStream: source, lastVideoTrackId: null, pendingLayerRender: null,
         previousTrackType: 'video', ABR_REASON_AUTO_BANDWIDTH: 'auto_bandwidth',
-        lagTracker: { endStall() {} }, stallWatchdog: { reset() {} },
+        endPlaybackStall() {}, emitTelemetry() {}, stallWatchdog: { reset() {} },
         catchUpController: { reset() {} }, activePlaybackPathName: 'edge',
         captureAudioOnlyCover() {}, hideAudioOnlyCover() {}, restoreLayerRenderBuffer() {}, showToast() {},
     });

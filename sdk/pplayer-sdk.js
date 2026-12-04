@@ -717,12 +717,12 @@ function shouldAttemptP2P(appId, streamName, codec) {
 // Mints a short-lived viewer token from appId+streamName via ppcenter's open
 // POST /v1/play/link (no appSecret in the browser), so a bare/`?appId=` page
 // can go through the normal ppcenter -> P2P/edge flow.
-async function mintViewerToken(ppcenter, appId, streamName) {
+async function mintViewerToken(ppcenter, appId, streamName, { force = false } = {}) {
     const cacheEnabled = sdkConfig().tokenCache !== false;
     const key = tokenCacheKey(ppcenter, appId, streamName);
     if (cacheEnabled) {
         const cached = viewerTokenCache.get(key);
-        if (cached && cached.expiresAtMs > Date.now() + TOKEN_CACHE_MARGIN_MS) {
+        if (!force && cached && cached.expiresAtMs > Date.now() + TOKEN_CACHE_MARGIN_MS) {
             return {
                 txTime: cached.txTime,
                 txSecret: cached.txSecret,
@@ -1396,8 +1396,14 @@ function reportPlayOutcome(playConfig, path, { isOK = true, reason = '' } = {}) 
     // video-load time the outcome reports.
     if (isOK) {
         startPlaySession(playConfig, path, costTime);
-        emitTelemetry('first_frame', { path, costTimeMs: costTime });
     }
+}
+
+function reportFirstPresentedFrame(path) {
+    const session = telemetrySession;
+    if (!session || session.firstFrame) return;
+    session.firstFrame = true;
+    emitTelemetry('first_frame', { path, costTimeMs: Math.max(0, Date.now() - session.startedAt) });
 }
 
 // Marks firstFrameAt at the first frame the browser actually presents, instead
@@ -1421,6 +1427,7 @@ function armFirstVideoFrameCallback(generation) {
             firstFrameAt = Date.now();
             reportPlayOutcome(activePlayConfig, activePlaybackPathName || 'edge');
         }
+        reportFirstPresentedFrame(activePlaybackPathName || 'edge');
     });
 }
 
@@ -1506,6 +1513,7 @@ function enterHeavyLagAudio() {
     attachPlaybackMedia(video.srcObject);
     syncHeavyLagAudio();
     if (heavyLagAudio.useLowest && activePlaybackPathName === 'p2p') fallbackHeavyLagP2P?.();
+    emitTelemetry('audio_only', { reason: 'heavy_lag', from: lastVideoTrackId });
     showToast('Weak network, switching to audio...');
 }
 
@@ -1518,7 +1526,7 @@ function checkVideoFreeze(stalled) {
     const now = performance.now();
     videoFreezeSince ??= now;
     if (now - videoFreezeSince > HEAVY_LAG_MS) {
-        lagTracker.endStall();
+        endPlaybackStall();
         enterHeavyLagAudio();
     }
 }
@@ -1549,18 +1557,19 @@ let playSessionStartedAt = 0;
 // Events are queued and uploaded in small batches off the playback critical
 // path. The endpoint is deliberately opt-in: set telemetryUrl (query, SDK
 // option, or window.pplayer.config) to the ppstat ingest URL.
-const TELEMETRY_SCHEMA_VERSION = 1;
 const TELEMETRY_BATCH_SIZE = 20;
 const TELEMETRY_FLUSH_MS = 5000;
 const TELEMETRY_MAX_QUEUE = 200;
+const TELEMETRY_MAX_BODY = 60 * 1024; // Leave room in the browser's 64 KiB keepalive quota.
+const TELEMETRY_MAX_PROPERTIES = 16 * 1024;
+const TELEMETRY_MAX_RETRY_MS = 60000;
 const TELEMETRY_CLIENT_KEY = 'pplayer.telemetryClientId';
-let telemetryQueue = [];
+const telemetryEncoder = new TextEncoder();
+const telemetryQueue = [];
 let telemetryFlushTimer = null;
+let telemetryInFlight = null;
 let telemetryClientIdCache = null;
-
-function telemetryEnabled() {
-    return sdkConfig().telemetry !== false;
-}
+let telemetrySession = null;
 
 function telemetryClientId() {
     if (telemetryClientIdCache) return telemetryClientIdCache;
@@ -1570,96 +1579,168 @@ function telemetryClientId() {
             telemetryClientIdCache = stored;
             return stored;
         }
-    } catch { /* storage disabled */ }
-    telemetryClientIdCache = globalThis.crypto?.randomUUID
-        ? crypto.randomUUID()
-        : `client-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    try { localStorage.setItem(TELEMETRY_CLIENT_KEY, telemetryClientIdCache); } catch { /* ignore */ }
+    } catch { /* storage may be disabled */ }
+    telemetryClientIdCache = newClientId();
+    try { localStorage.setItem(TELEMETRY_CLIENT_KEY, telemetryClientIdCache); } catch { /* storage may be disabled */ }
     return telemetryClientIdCache;
 }
 
-function telemetryEndpoint() {
-    if (!telemetryEnabled()) return null;
-    const configured = sdkConfig().telemetryUrl;
-    return configured ? String(configured) : null;
+function openTelemetrySession(playConfig, sessionId) {
+    const { telemetry, telemetryUrl } = sdkConfig();
+    const auth = playSessionAuthFields(playConfig);
+    if (telemetry === false || !telemetryUrl || !auth.txTime || !auth.txSecret) return null;
+    return {
+        endpoint: String(telemetryUrl), ppcenter: playConfig.ppcenter,
+        fields: { ...auth, sessionId, clientId: telemetryClientId() },
+        rejected: false, firstFrame: false, stallCount: 0, ice: null,
+        startedAt: playStartedAt,
+    };
 }
 
 function emitTelemetry(eventType, properties = {}) {
-    if (!telemetryEnabled() || !activePlayConfig || !telemetryEndpoint()) return;
-    const event = {
-        eventId: globalThis.crypto?.randomUUID
-            ? crypto.randomUUID()
-            : `evt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
-        eventType: String(eventType || '').slice(0, 64),
-        schemaVersion: TELEMETRY_SCHEMA_VERSION,
+    const session = telemetrySession;
+    if (!session || session.rejected || sdkConfig().telemetry === false) return;
+    const event = JSON.stringify({
+        eventId: newClientId(),
+        eventType,
+        schemaVersion: 1,
         occurredAt: new Date().toISOString(),
-        path: activePlaybackPathName || 'edge',
-        properties: properties && typeof properties === 'object' ? properties : {},
-    };
-    if (!event.eventType) return;
-    telemetryQueue.push(event);
-    if (telemetryQueue.length > TELEMETRY_MAX_QUEUE) {
-        telemetryQueue.splice(0, telemetryQueue.length - TELEMETRY_MAX_QUEUE);
+        path: properties.path || activePlaybackPathName || 'edge',
+        properties,
+    });
+    if (telemetryEncoder.encode(JSON.stringify(properties)).length > TELEMETRY_MAX_PROPERTIES) return;
+
+    let batch = telemetryQueue.at(-1);
+    const bytes = telemetryEncoder.encode(event).length + 1;
+    if (!batch || batch.session !== session || batch.payload || batch.events.length >= TELEMETRY_BATCH_SIZE ||
+        batch.bytes + bytes > TELEMETRY_MAX_BODY) {
+        if (batch && !batch.payload) batch.readyAt = Date.now();
+        const prefix = JSON.stringify(session.fields).slice(0, -1) + ',"events":[';
+        const headerBytes = telemetryEncoder.encode(prefix).length + 2;
+        if (headerBytes + bytes > TELEMETRY_MAX_BODY) return;
+        batch = {
+            session, fields: session.fields, prefix, bytes: headerBytes,
+            events: [], readyAt: Date.now() + TELEMETRY_FLUSH_MS, attempts: 0,
+        };
+        telemetryQueue.push(batch);
     }
-    if (telemetryQueue.length >= TELEMETRY_BATCH_SIZE) {
-        flushTelemetry();
-        return;
+    batch.events.push(event);
+    batch.bytes += bytes;
+    if (batch.events.length === TELEMETRY_BATCH_SIZE) batch.readyAt = Date.now();
+
+    let queuedEvents = telemetryQueue.reduce((total, item) => total + item.events.length, 0);
+    while (queuedEvents > TELEMETRY_MAX_QUEUE) {
+        const oldest = telemetryQueue.find(item => item !== telemetryInFlight);
+        queuedEvents -= oldest.events.length;
+        removeTelemetryBatch(oldest);
     }
-    if (telemetryFlushTimer === null) {
-        telemetryFlushTimer = setTimeout(() => {
-            telemetryFlushTimer = null;
-            flushTelemetry();
-        }, TELEMETRY_FLUSH_MS);
-    }
+    scheduleTelemetryFlush();
 }
 
-function requeueTelemetry(events) {
-    if (!events.length) return;
-    telemetryQueue = events.concat(telemetryQueue).slice(-TELEMETRY_MAX_QUEUE);
-    if (telemetryFlushTimer === null && telemetryQueue.length) {
-        telemetryFlushTimer = setTimeout(() => {
-            telemetryFlushTimer = null;
-            flushTelemetry();
-        }, TELEMETRY_FLUSH_MS);
+function removeTelemetryBatch(batch) {
+    const index = telemetryQueue.indexOf(batch);
+    if (index !== -1) telemetryQueue.splice(index, 1);
+}
+
+function scheduleTelemetryFlush() {
+    clearTimeout(telemetryFlushTimer);
+    telemetryFlushTimer = null;
+    if (telemetryInFlight || !telemetryQueue.length) return;
+    const next = Math.min(...telemetryQueue.map(batch => batch.readyAt));
+    telemetryFlushTimer = setTimeout(flushTelemetry, Math.min(0x7fffffff, Math.max(0, next - Date.now())));
+}
+
+function retryTelemetry(batch, retryAfter) {
+    const now = Date.now();
+    const requestedDelay = retryAfter
+        ? (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - now)
+        : 0;
+    const backoff = Math.min(TELEMETRY_MAX_RETRY_MS, 1000 * 2 ** batch.attempts++);
+    batch.readyAt = now + (Number.isFinite(requestedDelay) ? Math.max(requestedDelay, backoff) : backoff);
+}
+
+function refreshTelemetryToken(batch) {
+    const { session, fields } = batch;
+    if (session.rejected || session.fields !== fields) return;
+    session.rejected = true;
+    for (const batch of [...telemetryQueue]) {
+        if (batch.session === session) removeTelemetryBatch(batch);
+    }
+    if (telemetrySession !== session) return;
+    const { appId, streamName } = session.fields;
+    mintViewerToken(session.ppcenter, appId, streamName, { force: true }).then(({ txTime, txSecret }) => {
+        if (telemetrySession !== session) return;
+        session.fields = { ...session.fields, txTime, txSecret };
+        session.rejected = false;
+    }).catch(() => { /* telemetry auth is best-effort */ });
+}
+
+async function sendTelemetryBatch(batch) {
+    telemetryInFlight = batch;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+        const response = await fetch(batch.session.endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: batch.payload,
+        });
+        if (response.status === 401) {
+            refreshTelemetryToken(batch);
+        } else if (response.status === 429 || response.status >= 500) {
+            retryTelemetry(batch, response.headers.get('Retry-After'));
+        } else {
+            removeTelemetryBatch(batch);
+        }
+    } catch {
+        retryTelemetry(batch);
+    } finally {
+        clearTimeout(timeout);
+        telemetryInFlight = null;
+        scheduleTelemetryFlush();
     }
 }
 
 function flushTelemetry({ beacon = false, all = false } = {}) {
-    if (telemetryFlushTimer !== null) {
-        clearTimeout(telemetryFlushTimer);
-        telemetryFlushTimer = null;
-    }
-    if (!telemetryQueue.length) return;
-    const endpoint = telemetryEndpoint();
-    if (!endpoint || !activePlayConfig) {
-        telemetryQueue = [];
+    const now = Date.now();
+    if (sdkConfig().telemetry === false) {
+        telemetryQueue.length = 0;
+        scheduleTelemetryFlush();
         return;
     }
-    const events = telemetryQueue.splice(0, all ? telemetryQueue.length : TELEMETRY_BATCH_SIZE);
-    const payload = JSON.stringify({
-        ...playSessionAuthFields(activePlayConfig),
-        sessionId: playSessionId || telemetryClientId(),
-        clientId: telemetryClientId(),
-        events,
-    });
-    if (beacon && typeof navigator !== 'undefined' && navigator.sendBeacon) {
-        try {
-            navigator.sendBeacon(endpoint, new Blob([payload], { type: 'text/plain' }));
-        } catch { /* best-effort */ }
-        return;
+    if (all) {
+        for (const batch of telemetryQueue) {
+            if (!batch.payload) batch.readyAt = now;
+        }
     }
-    try {
-        fetch(endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            keepalive: true,
-            body: payload,
-        }).then((res) => {
-            if (res.status >= 500) requeueTelemetry(events);
-        }).catch(() => requeueTelemetry(events));
-    } catch {
-        requeueTelemetry(events);
+    if (beacon) {
+        for (const batch of [...telemetryQueue]) {
+            if (batch.readyAt > now) continue;
+            batch.payload ??= batch.prefix + batch.events.join(',') + ']}';
+            const body = new Blob([batch.payload], { type: 'text/plain' });
+            try {
+                if (navigator.sendBeacon?.(batch.session.endpoint, body)) {
+                    removeTelemetryBatch(batch);
+                    continue;
+                }
+            } catch { /* try keepalive below */ }
+            try {
+                fetch(batch.session.endpoint, { method: 'POST', keepalive: true, body })
+                    .then(response => {
+                        if (response.status === 401) refreshTelemetryToken(batch);
+                    }).catch(() => {});
+            } catch { /* page unload is best-effort */ }
+            removeTelemetryBatch(batch);
+        }
+    } else if (!telemetryInFlight) {
+        const batch = telemetryQueue.find(item => item.readyAt <= now);
+        if (batch) {
+            batch.payload ??= batch.prefix + batch.events.join(',') + ']}';
+            sendTelemetryBatch(batch);
+        }
     }
+    scheduleTelemetryFlush();
 }
 
 function playSessionAuthFields(playConfig) {
@@ -1678,7 +1759,7 @@ function postPlaySession(path, body, { beacon = false } = {}) {
     if (beacon && typeof navigator !== 'undefined' && navigator.sendBeacon) {
         // text/plain is CORS-safelisted, so the unload beacon is not
         // preflighted; ppcenter parses the body as JSON regardless of type.
-        navigator.sendBeacon(url, new Blob([payload], { type: 'text/plain' }));
+        try { navigator.sendBeacon(url, new Blob([payload], { type: 'text/plain' })); } catch { /* best-effort */ }
         return;
     }
     try {
@@ -1704,6 +1785,7 @@ function startPlaySession(playConfig, path, costTimeMs = 0) {
         qualityLevel: currentQualityLevel(),
         costTime: costTimeMs > 0 ? costTimeMs : undefined,
     });
+    telemetrySession = openTelemetrySession(playConfig, playSessionId);
     emitTelemetry('session_start', {
         path,
         costTimeMs: costTimeMs > 0 ? costTimeMs : 0,
@@ -1759,6 +1841,8 @@ function stopPlaySession(reason = 'client_stopped', { beacon = false } = {}) {
     flushTelemetry({ beacon, all: true });
     playSessionId = null;
     playSessionStartedAt = 0;
+    telemetrySession = null;
+    pendingAbrTelemetry = null;
 }
 
 // A tab closing without going through stopStream still delivers a stop via
@@ -1808,9 +1892,35 @@ function initBatteryPolicy() {
     }).catch(() => { /* unavailable / permission denied */ });
 }
 
-function switchMediaTrack(trackId, reason) {
+let pendingAbrTelemetry = null;
+
+function completeAbrTelemetry(trackId) {
+    const pending = pendingAbrTelemetry;
+    if (!pending || pending.to !== trackId) return;
+    pendingAbrTelemetry = null;
+    if (pending.sessionId === playSessionId) {
+        const { sessionId, ...properties } = pending;
+        emitTelemetry('abr_switch', properties);
+    }
+}
+
+function switchMediaTrack(trackId, reason, decision = null) {
     if (!controlClient) return;
+    const from = abrEngine.currentTrackId;
+    const recordSwitch = (to) => {
+        pendingAbrTelemetry = null;
+        if (reason !== ABR_REASON_AUTO_BANDWIDTH || to === from || !playSessionId) return;
+        pendingAbrTelemetry = {
+            ...decision, sessionId: playSessionId, from, to,
+            decision: decision?.decision || (to === abrEngine.audioTrackId ||
+                (from !== abrEngine.audioTrackId &&
+                 abrEngine.videoTrackIds.indexOf(to) < abrEngine.videoTrackIds.indexOf(from))
+                ? 'downgrade' : 'upgrade'),
+            reason: decision?.reason || reason,
+        };
+    };
     if (trackId === abrEngine.audioTrackId) {
+        recordSwitch(trackId);
         // Capture before the server pauses the video track and the element is
         // paused, while the last frame is still available.
         captureAudioOnlyCover();
@@ -1827,7 +1937,8 @@ function switchMediaTrack(trackId, reason) {
         videoPaused = true;
         abrEngine.notifyLayerSwitched(trackId);
         previousTrackType = 'audio';
-        emitTelemetry('audio_only', { reason, from: lastVideoTrackId });
+        completeAbrTelemetry(trackId);
+        if (from !== trackId) emitTelemetry('audio_only', { reason, from });
         return;
     }
     // A device cap (low battery -> 720p) applies to manual picks and initial
@@ -1849,6 +1960,7 @@ function switchMediaTrack(trackId, reason) {
         console.log(`[Main] Ignore redundant layer switch: ${trackId} (${reason})`);
         return;
     }
+    recordSwitch(trackId);
     if (videoPaused || wasAudioOnly) {
         // Audio-only pauses video but keeps the selector on the last video
         // layer. Resume media first; select only when the target differs.
@@ -1866,6 +1978,7 @@ function switchMediaTrack(trackId, reason) {
         if (resumingSameLayer) {
             abrEngine.notifyLayerSwitched(trackId);
             previousTrackType = 'video';
+            completeAbrTelemetry(trackId);
             return;
         }
     } else {
@@ -2034,26 +2147,34 @@ video.addEventListener('waiting', () => {
     if (heavyLagTimer === null) {
         heavyLagTimer = setTimeout(() => {
             heavyLagTimer = null;
-            if (lagTracker.endStall()) enterHeavyLagAudio();
+            if (endPlaybackStall()) enterHeavyLagAudio();
         }, HEAVY_LAG_MS + 1);
     }
 });
+
+function endPlaybackStall(now = Date.now()) {
+    const startedAt = lagTracker.stalledSince;
+    const counted = lagTracker.endStall(now);
+    if (startedAt !== null && now > startedAt && telemetrySession) {
+        emitTelemetry('rebuffer', {
+            count: ++telemetrySession.stallCount,
+            durationMs: now - startedAt,
+            path: activePlaybackPathName || 'edge',
+        });
+    }
+    return counted;
+}
 
 video.addEventListener('playing', () => {
     if (video.srcObject) startupMark('media-playing', `readyState=${video.readyState} hidden=${document.hidden}`, startupTrace, 'media-attached');
     console.log('[Video] State: PLAYING');
     clearHeavyLagTimer();
-    if (lagTracker.stalledSince !== null && Date.now() - lagTracker.stalledSince > HEAVY_LAG_MS) {
-        enterHeavyLagAudio();
-    }
-    if (lagTracker.endStall()) {
+    const now = Date.now();
+    const heavy = lagTracker.stalledSince !== null && now - lagTracker.stalledSince > HEAVY_LAG_MS;
+    if (endPlaybackStall(now)) {
         console.log(`[Lag] Rebuffering: ${lagTracker.count} event(s), ${Math.round(lagTracker.durationMs)} ms total`);
-        emitTelemetry('rebuffer', {
-            count: lagTracker.count,
-            durationMs: Math.round(lagTracker.durationMs),
-            path: activePlaybackPathName || 'edge',
-        });
     }
+    if (heavy) enterHeavyLagAudio();
 });
 
 video.addEventListener('pause', () => {
@@ -2517,6 +2638,7 @@ function negotiateAndConnect(generation, url, codecType) {
             // the retry to a new Play/Start request.
             if (generation !== readerGeneration) return;
             console.warn('[Main] stream is offline (persistent 404); stopped retrying until a new play request:', err);
+            stopPlaySession('stream_unavailable');
             if (statsContainer) {
                 statsContainer.innerHTML = '<div style="color: #ff9800; text-align: center;">Stream offline - press Play to retry</div>';
             }
@@ -2604,18 +2726,23 @@ function logSelectedCandidatePair(pc) {
             remote: label(remote),
             currentRoundTripTimeMs: rttMs,
         });
-        if (typeof emitTelemetry === 'function') {
-            try {
-                emitTelemetry('ice_transport', {
-                    protocol,
-                    rttMs: rttMs ?? 0,
-                    incomingBps: Number(pair.availableIncomingBitrate) || 0,
-                    path: activePlaybackPathName || 'edge',
-                });
-            } catch { /* telemetry must never break stats */ }
-        }
         return { rttMs, protocol, incomingBps: pair.availableIncomingBitrate };
     }).catch(() => null);
+}
+
+function observeTelemetryIce(pc, pair, byId) {
+    const session = telemetrySession;
+    if (!session || pair?.state !== 'succeeded') return;
+    const protocol = String(byId.get(pair.remoteCandidateId)?.protocol ||
+        byId.get(pair.localCandidateId)?.protocol || '').toLowerCase();
+    if (!protocol || (session.ice?.pc === pc && session.ice.id === pair.id)) return;
+    session.ice = { pc, id: pair.id };
+    emitTelemetry('ice_transport', {
+        protocol,
+        rttMs: Number.isFinite(pair.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : 0,
+        incomingBps: Number(pair.availableIncomingBitrate) || 0,
+        path: activePlaybackPathName || 'edge',
+    });
 }
 
 function shouldTryTcp(selected, threshold) {
@@ -2867,6 +2994,7 @@ async function startStream(forceManual = false) {
 // pair those endpoints verify against. Reporting is best-effort: if the mint
 // fails the preview still plays, just uncounted.
 async function startDirectWhepUrl(rawUrl, generation, ppcenter) {
+    const trace = startupTrace;
     const explicitCodec = String(rawUrl).match(/\/(h264|hevc)\/whep(?:\?|$)/);
     const codecType = explicitCodec ? explicitCodec[1] : 'h264';
 
@@ -2897,6 +3025,7 @@ async function startDirectWhepUrl(rawUrl, generation, ppcenter) {
         }
     }
 
+    if (generation !== readerGeneration) return;
     statsContainer.innerHTML = '<div style="color: #00bcd4; text-align: center;">Connecting WHEP...</div>';
     negotiateAndConnect(generation, rawUrl, codecType);
     lastStats.timestamp = Date.now();
@@ -3273,6 +3402,7 @@ function startP2PPlayback(decision, generation, playConfig) {
                     startupMark('first-frame');
                     if (verifyTimer) clearTimeout(verifyTimer);
                     reportPlayOutcome(playConfig, 'p2p');
+                    reportFirstPresentedFrame('p2p');
                 });
             } else {
                 settled = true;
@@ -3391,6 +3521,7 @@ function initControlClient(whepUrl, sessionId) {
     // previous session's active layer / pending switch no longer apply. Without
     // this, a reconnect that starts at 720p kept the old "current = 360p"
     // bookkeeping and ABR never issued the 720p -> 360p downgrade again.
+    pendingAbrTelemetry = null;
     if (abrEngine && typeof abrEngine.beginSession === 'function') {
         abrEngine.beginSession();
     }
@@ -3504,11 +3635,14 @@ function initControlClient(whepUrl, sessionId) {
                 resumeVideoFromAudioOnly();
             }
             
+            const from = abrEngine.currentTrackId;
             previousTrackType = currentTrack ? currentTrack.type : null;
             abrEngine.notifyLayerSwitched(id);
+            completeAbrTelemetry(id);
             
             // Pause video on audio-only to save bandwidth
             if (id === abrEngine.audioTrackId) {
+                if (!wasAudioOnly && from !== id) emitTelemetry('audio_only', { reason: 'layer_switch', from });
                 pendingLayerRender = null;
                 restoreLayerRenderBuffer();
                 pauseVideoForAudioOnly();
@@ -3857,8 +3991,10 @@ async function updateStats() {
         negotiatedCodecs = readNegotiatedCodecs(pc);
 
         const visibilityRevision = playbackVisibilityRevision;
+        const generation = readerGeneration;
         const stats = await pc.getStats();
-        if (pc !== playbackPeer() || visibilityRevision !== playbackVisibilityRevision) return;
+        if (generation !== readerGeneration || pc !== playbackPeer() ||
+            visibilityRevision !== playbackVisibilityRevision) return;
         const now = Date.now();
         const deltaTime = (now - lastStats.timestamp) / 1000;
         if (deltaTime <= 0) return;
@@ -3886,7 +4022,8 @@ async function updateStats() {
             }
         });
 
-        networkStats = selectedCandidatePairOf(stats).pair;
+        const { pair, byId } = selectedCandidatePairOf(stats);
+        networkStats = pair;
 
         // --- Compute live metrics ---
         let videoKbps = 0;
@@ -4065,7 +4202,11 @@ async function updateStats() {
                     'source=stats-observation');
                 reportPlayOutcome(activePlayConfig, activePlaybackPathName || 'edge');
             }
+            if (typeof video.requestVideoFrameCallback !== 'function') {
+                reportFirstPresentedFrame(activePlaybackPathName || 'edge');
+            }
         }
+        observeTelemetryIce(pc, networkStats, byId);
         if (firstFrameDecoded) {
             trackClientFpsForReport(averageDecodedFps, sourceFps, videoActiveForAbr);
             stallWatchdog.update(videoKbps, fps, videoActiveForAbr);
@@ -4161,11 +4302,7 @@ async function updateStats() {
                     if (abrDecision.decision === 'downgrade') {
                         abrDowngradeAt = performance.now();
                     }
-                    const abrFrom = abrEngine.currentTrackId;
-                    switchMediaTrack(abrDecision.targetTrackId, ABR_REASON_AUTO_BANDWIDTH);
-                    emitTelemetry('abr_switch', {
-                        from: abrFrom,
-                        to: abrDecision.targetTrackId,
+                    switchMediaTrack(abrDecision.targetTrackId, ABR_REASON_AUTO_BANDWIDTH, {
                         decision: abrDecision.decision,
                         reason: abrDecision.reason,
                         rttMs: rttMs ?? 0,

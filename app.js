@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=20261204-startup3';
+import PPPlayer from './sdk/pplayer-sdk.js?v=20261204-telemetry';
 
 const $ = (id) => document.getElementById(id);
 const ui = {

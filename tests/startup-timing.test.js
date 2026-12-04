@@ -163,10 +163,12 @@ test('a prior stats observation cannot suppress native first-frame diagnostics o
         recordStartupPresentation: () => events.push('presentation'),
         startupMark: name => events.push(name),
         reportPlayOutcome: () => assert.fail('Playback was already reported from stats'),
+        activePlaybackPathName: 'edge',
+        reportFirstPresentedFrame: path => events.push(path),
     });
     arm(1);
     callback(20, { processingDuration: 0.003 });
-    assert.deepEqual(events, ['presentation', 'first-frame']);
+    assert.deepEqual(events, ['presentation', 'first-frame', 'edge']);
 });
 
 class FakePeerConnection {

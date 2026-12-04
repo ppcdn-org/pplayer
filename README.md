@@ -254,6 +254,11 @@ const player = await PPPlayer.create({
 
 or use `?telemetryUrl=...`; `?telemetry=0` disables it.
 
+Batches retain their original stream, session and event IDs across retries.
+Network errors, HTTP 429 and 5xx are retried with backoff. HTTP 401 drops the
+rejected batch and refreshes the viewer token for future events. Page unload
+uses best-effort beacon delivery.
+
 ## Statistics panel
 
 Statistics come from `RTCPeerConnection.getStats()` and `requestVideoFrameCallback`. Common fields:
