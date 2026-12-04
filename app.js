@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=20261203-startup2';
+import PPPlayer from './sdk/pplayer-sdk.js?v=20261204-startup3';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -274,10 +274,6 @@ async function autoStart() {
     if (directUrl) {
         const options = { url: directUrl, p2p: ui.p2p.checked, ppcenter: queryPpcenter };
         try {
-            // Warm the WHEP ICE before the visible play, then reuse the same
-            // session. The cold handshake still costs its network latency, but
-            // it no longer lands inside the play's measured first-frame path.
-            await player.preconnect(options);
             await play(options);
         } catch {
             // play() already surfaced the error.
@@ -295,10 +291,6 @@ async function autoStart() {
     if (options) {
         prefillStreamInput(options.appId, options.streamName, options.codec);
         try {
-            // Warm the WHEP ICE before the visible play, then reuse the same
-            // session. The cold handshake still costs its network latency, but
-            // it no longer lands inside the play's measured first-frame path.
-            await player.preconnect(options);
             await play(options);
         } catch {
             // play() already surfaced the error.

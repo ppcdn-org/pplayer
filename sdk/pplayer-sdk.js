@@ -104,6 +104,8 @@ function mountPlayer(container, options) {
     playsinline: true,
     muted: true,
   });
+  // Set the live muted state before the first play() call.
+  video.muted = true;
   if (options.controls !== false) video.setAttribute('controls', '');
 
   if (!options.height && !(container.clientHeight > 0)) {
