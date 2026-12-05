@@ -46,7 +46,7 @@ function fixture(activeId = 1, trackList = tracks) {
     runInNewContext(abrModule, {
         __modules: modules,
         performance: { now: () => time },
-        console: { log() {} },
+        console: { log() {} }, playbackDebugLog() {},
         fetch() {
             fetchCalls++;
             throw new Error('ABR must use the existing media session');

@@ -4,6 +4,8 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const sdk = readFileSync(new URL('../sdk/pplayer-sdk.js', import.meta.url), 'utf8');
+const stunCode = sdk.match(/^const PLATFORM_STUN_URL = .*;$/m)[0];
+const debugCode = sdk.slice(sdk.indexOf('const playbackDebug'), sdk.indexOf('function __require'));
 const timingCode = sdk.slice(sdk.indexOf('function startupBegin()'), sdk.indexOf('function tokenCacheKey('));
 const readerCode = sdk.slice(sdk.indexOf('const STREAM_GONE_MAX_404'), sdk.indexOf('exports["MMXControlClient"]'));
 
@@ -13,9 +15,10 @@ test('startup timing isolates overlapping plays and measures from a zero clock',
     const timing = runInNewContext(`
         let startupSequence = 0;
         let startupTrace = null;
+        ${debugCode}
         ${timingCode}
         ({ startupBegin, startupMark });
-    `, { performance: { now: () => now }, console: { log: text => logs.push(text) } });
+    `, { URLSearchParams, location: { search: '?debug' }, performance: { now: () => now }, console: { log: text => logs.push(text) } });
     const first = timing.startupBegin();
     timing.startupMark('post-start', '', first);
     now = 25;
@@ -33,7 +36,7 @@ test('startup timing isolates overlapping plays and measures from a zero clock',
     assert.equal(logs.length, 5);
 });
 
-function mediaTimingFixture() {
+function mediaTimingFixture(search = '?debug') {
     let now = 0;
     let nextTimer = 1;
     const timers = new Map();
@@ -41,11 +44,12 @@ function mediaTimingFixture() {
     const timing = runInNewContext(`
         let startupSequence = 0;
         let startupTrace = null;
+        ${debugCode}
         ${timingCode}
         ({ startupBegin, startupMark, recordStartupVideoFrame,
             recordStartupPresentation, startStartupMediaStats });
     `, {
-        performance: { now: () => now },
+        URLSearchParams, location: { search }, performance: { now: () => now },
         console: { log: text => logs.push(text) },
         setTimeout(callback, delay) {
             const id = nextTimer++;
@@ -157,9 +161,10 @@ test('a prior stats observation cannot suppress native first-frame diagnostics o
     const events = [];
     const code = sdk.slice(sdk.indexOf('function armFirstVideoFrameCallback('), sdk.indexOf('// The startup ICE check'));
     const arm = runInNewContext(code + '\narmFirstVideoFrameCallback;', {
-        firstFrameCallbackArmed: false, readerGeneration: 1, firstFrameAt: 10,
+        firstFrameCallbackArmed: false, firstFrameCallbackId: null, edgeTransportRace: null,
+        readerGeneration: 1, firstFrameAt: 10,
         startupTrace: {}, lastVideoPlaybackPeer: null, playbackPeer: () => ({}),
-        video: { requestVideoFrameCallback: value => { callback = value; } },
+        video: { requestVideoFrameCallback: value => { callback = value; return 1; } },
         recordStartupPresentation: () => events.push('presentation'),
         startupMark: name => events.push(name),
         reportPlayOutcome: () => assert.fail('Playback was already reported from stats'),
@@ -171,8 +176,130 @@ test('a prior stats observation cannot suppress native first-frame diagnostics o
     assert.deepEqual(events, ['presentation', 'first-frame', 'edge']);
 });
 
+function transportRaceFixture() {
+    const calls = [];
+    let timeout;
+    const section = sdk.slice(sdk.indexOf('function createEdgeTransportRace('), sdk.indexOf('function observeTelemetryIce('));
+    const fixture = runInNewContext(`${section}
+        let readerGeneration = 1;
+        let edgeTransportRace = createEdgeTransportRace('https://edge.example/whep', 1);
+        ({ race: edgeTransportRace, invalidate() { readerGeneration++; } });`, {
+        setTimeout(fn, delay) { assert.equal(delay, 2500); timeout = fn; return 1; },
+        clearTimeout() { timeout = undefined; },
+        logSelectedCandidatePair: async pc => pc.sample,
+        rememberIceTransport: (url, name) => calls.push(`cache:${name}`),
+        console: { log() {} },
+    });
+    const { race } = fixture;
+    for (const name of ['udp', 'tcp']) {
+        const reader = { conf: {}, pc: {}, close: () => calls.push(`close:${name}`) };
+        race.add(name, reader, () => calls.push(`play:${name}`), () => {});
+        fixture[name] = reader;
+    }
+    async function connect(name, rttMs, protocol = name) {
+        const { pc } = fixture[name];
+        pc.sample = { rttMs, protocol };
+        race.connected(name, pc);
+        await Promise.resolve();
+    }
+    return { ...fixture, calls, connect, expire: () => timeout?.() };
+}
+
+test('normal startup logs only a short summary while debug keeps step timings', () => {
+    const timing = mediaTimingFixture('');
+    const trace = timing.startupBegin();
+    timing.setTime(300);
+    timing.startupMark('decision', '', trace);
+    timing.startupMark('peer1.attempt1.candidate-host', '', trace);
+    timing.setTime(800);
+    timing.startupMark('first-frame', '', trace);
+    assert.deepEqual(timing.logs, ['[Startup] total 800ms (run=1, decision=+300ms)']);
+    assert.equal(trace.marks.get('peer1.attempt1.candidate-host'), 300);
+});
+
+test('UDP starts without waiting; TCP can win with a substantially better measured RTT before first frame', async () => {
+    const f = transportRaceFixture();
+    await f.connect('udp', 425);
+    assert.deepEqual(f.calls, ['play:udp']);
+    await f.connect('tcp', 55);
+    assert.deepEqual(f.calls, ['play:udp', 'play:tcp', 'close:udp', 'cache:tcp']);
+    assert.equal(f.race.pending(), false);
+});
+
+test('keep UDP if TCP advantage is small, missing, on the wrong transport, or offered after first frame', async () => {
+    for (const [rtt, protocol, afterFirstFrame] of [[320, 'tcp', false], [null, 'tcp', false], [25, 'udp', false], [25, 'tcp', true]]) {
+        const f = transportRaceFixture();
+        await f.connect('udp', 425);
+        if (afterFirstFrame) f.race.finish();
+        await f.connect('tcp', rtt, protocol);
+        f.race.finish();
+        assert.deepEqual(f.calls, ['play:udp', 'close:tcp', 'cache:udp']);
+    }
+});
+
+test('failed UDP or a timed-out UDP leg can fall back to connected TCP', async () => {
+    for (const fail of [true, false]) {
+        const f = transportRaceFixture();
+        await f.connect('tcp', 60);
+        assert.deepEqual(f.calls, []);
+        if (fail) f.race.failed('udp');
+        else f.expire();
+        assert.deepEqual(f.calls, ['play:tcp', 'close:udp', 'cache:tcp']);
+    }
+});
+
+test('stop or generation change closes both trial legs and ignores late metrics', async () => {
+    for (const stop of [true, false]) {
+        const f = transportRaceFixture();
+        if (stop) f.race.cancel();
+        else { f.invalidate(); f.expire(); }
+        await f.connect('udp', 400);
+        await f.connect('tcp', 40);
+        assert.deepEqual(f.calls, ['close:udp', 'close:tcp']);
+    }
+});
+
+test('transport cache shares across codec paths on one edge, not across edges, and expires', () => {
+    const data = new Map();
+    let now = 0;
+    const code = sdk.slice(sdk.indexOf('const ICE_TRANSPORT_STORAGE_KEY'), sdk.indexOf('// WHEP prefers UDP'));
+    const { read, write } = runInNewContext(`${code}\n({ read: readRememberedIceTransport, write: rememberIceTransport });`, {
+        URL, Date: { now: () => now }, localStorage: {
+            getItem: key => data.get(key), setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key),
+        },
+    });
+    write('https://edge.example/one/h264/whep', 'tcp');
+    assert.equal(read('https://edge.example/two/hevc/whep'), 'tcp');
+    assert.equal(read('https://other.example/two/hevc/whep'), null);
+    now = 30 * 60 * 1000;
+    assert.equal(read('https://edge.example/two/hevc/whep'), null);
+});
+
+test('a losing reader deletes a WHEP session allocated after it was closed', async () => {
+    const methods = [];
+    let respond;
+    const Reader = runInNewContext(`${stunCode}\n${readerCode}\nMediaMTXWebRTCReader;`, {
+        URL, RTCPeerConnection: FakePeerConnection,
+        RTCSessionDescription: class { constructor(value) { Object.assign(this, value); } },
+        console: { log() {}, warn() {}, error() {} }, playbackDebugLog() {},
+        fetch(url, { method }) {
+            methods.push([method, url]);
+            if (method === 'POST') return new Promise(resolve => { respond = resolve; });
+            return Promise.resolve({ status: 204 });
+        },
+    });
+    const reader = new Reader({ url: 'https://edge.example/whep', platform: true, transportTrial: 'tcp', transport: 'tcp',
+        onConnected: () => assert.fail('closed reader must not activate') });
+    await new Promise(setImmediate);
+    reader.close();
+    respond({ status: 201, headers: { get: () => '/late-session' } });
+    await new Promise(setImmediate);
+    assert.deepEqual(methods, [['POST', 'https://edge.example/whep'], ['DELETE', 'https://edge.example/late-session']]);
+});
+
 class FakePeerConnection {
-    constructor() {
+    constructor(config) {
+        this.config = config;
         this.transceivers = [];
         this.connectionState = 'new';
     }
@@ -206,7 +333,8 @@ class FakePeerConnection {
 async function connectReader(onTiming, discovery = {}) {
     const requests = [];
     let now = 0;
-    const Reader = runInNewContext(readerCode + '\nMediaMTXWebRTCReader;', {
+    const headers = [];
+    const Reader = runInNewContext(stunCode + '\n' + readerCode + '\nMediaMTXWebRTCReader;', {
         URL,
         Date: class extends Date { static now() { return now; } },
         RTCPeerConnection: FakePeerConnection,
@@ -220,9 +348,10 @@ async function connectReader(onTiming, discovery = {}) {
         jitteredDelay: value => value,
         clearTimeout() {},
         window: { setTimeout: () => 1 },
-        console: { log() {}, warn() {}, error() {} },
+        console: { log() {}, warn() {}, error() {} }, playbackDebugLog() {},
         fetch: async (url, options) => {
             requests.push(options.method);
+            headers.push(options.headers);
             return {
                 status: options.method === 'POST' ? 201 : (discovery.status ?? 204),
                 headers: {
@@ -236,15 +365,39 @@ async function connectReader(onTiming, discovery = {}) {
             };
         },
     });
-    async function connect(url = 'https://edge.example/whep') {
+    async function connect(url = 'https://edge.example/whep', config = discovery.config) {
         let reader;
         await new Promise((resolve, reject) => {
-            reader = new Reader({ url, onTiming, onConnected: resolve, onError: reject });
+            reader = new Reader({ url, ...config, onTiming, onConnected: resolve, onError: reject });
         });
         return reader;
     }
-    return { reader: await connect(), requests, connect, advance: milliseconds => { now += milliseconds; } };
+    return { reader: await connect(), requests, headers, connect, advance: milliseconds => { now += milliseconds; } };
 }
+
+test('platform WHEP skips OPTIONS and uses only fixed STUN on every codec path', async () => {
+    const { reader, connect, requests } = await connectReader(undefined, { config: { platform: true } });
+    for (const path of ['hevc/whep', 'h264/whep', 'whep']) {
+        const peer = (await connect(`https://edge.example/app/stream/${path}`)).pc;
+        assert.deepEqual(Array.from(peer.config.iceServers, server => server.urls), ['stun:stun.pp-cdn.org:3478']);
+    }
+    assert.equal(reader.pc.config.iceServers[0].urls, 'stun:stun.pp-cdn.org:3478');
+    assert.deepEqual(requests, Array.from({ length: 4 }, () => ['POST', 'PATCH']).flat());
+});
+
+test('custom direct WHEP retains endpoint authorization and discovered TURN credentials', async () => {
+    const { reader, requests, headers } = await connectReader(undefined, {
+        config: { token: 'custom-token' },
+        link: '<turn:turn.example:3478>; rel="ice-server"; username="viewer"; credential="secret"; credential-type="password"',
+    });
+    assert.deepEqual(requests, ['OPTIONS', 'POST', 'PATCH']);
+    assert.equal(headers[0].Authorization, 'Bearer custom-token');
+    assert.equal(headers[1].Authorization, 'Bearer custom-token');
+    const [server] = reader.pc.config.iceServers;
+    assert.deepEqual(Array.from(server.urls), ['turn:turn.example:3478']);
+    assert.equal(server.username, 'viewer');
+    assert.equal(server.credential, 'secret');
+});
 
 test('STUN discovery cache survives a new signed URL and expires after five minutes', async () => {
     const events = [];

@@ -2,6 +2,14 @@ const __modules = Object.create(null);
 
 const __cache = Object.create(null);
 
+// Use the DNS-only STUN host, not the Cloudflare-fronted ppcenter API host.
+const PLATFORM_STUN_URL = 'stun:stun.pp-cdn.org:3478';
+
+const playbackDebug = new URLSearchParams(globalThis.location?.search).has('debug');
+function playbackDebugLog(...args) {
+  if (playbackDebug) console.log(...args);
+}
+
 function __require(id) {
   const cached = __cache[id];
   if (cached) return cached.exports;
@@ -381,14 +389,15 @@ __modules["/main.js"] = function (module, exports, __require) {
 // Supports both tx HTML (#player-container-id, #quality-select)
 // and legacy mmx HTML (#video, #layerSelect)
 
-const { MMXControlClient, MediaMTXWebRTCReader, ABR_REASON_AUTO_BANDWIDTH } = __require("/ppplayer.mjs");
+const { MMXControlClient, MediaMTXWebRTCReader, ABR_REASON_AUTO_BANDWIDTH,
+    readRememberedIceTransport, rememberIceTransport } = __require("/ppplayer.mjs");
 const { ABREngine } = __require("/abr-engine.mjs");
 const { attachSeiTimestampReader, attachPassthroughTransform } = __require("/sei-timestamp.mjs");
 const { selectPlaybackCodec } = __require("/codec-capability.mjs");
 const { TimeSync } = __require("/time-sync.mjs");
-const { parsePlayRequest, requestPlayDecisionWithRetry } = __require("/play-request.mjs");
+const { parsePlayRequest, requestPlayDecision, requestPlayDecisionWithRetry, validatePlayDecision } = __require("/play-request.mjs");
 const { buildEdgeWhepUrl } = __require("/edge-url.mjs");
-const { isWhepUrl, looksLikeUrl, WHEP_ONLY_MESSAGE } = __require("/whep-url.mjs");
+const { isPlatformWhepUrl, isWhepUrl, looksLikeUrl, WHEP_ONLY_MESSAGE } = __require("/whep-url.mjs");
 const { createDirectP2PPlayback, createPlaybackRace, startPlaybackFromDecision } = __require("/play-decision-runner.mjs");
 const { gatherNatProbe, submitNatProbe } = __require("/nat-probe.mjs");
 const { isValidObsTimestampMessage, computeDelayMs } = __require("/obs-timestamp.mjs");
@@ -485,10 +494,8 @@ const TCP_FALLBACK_MIN_INCOMING_BPS = 2_500_000;
 // the existing WHEP session over the edge's TCP listener.
 const MEDIA_RTT_TCP_RECONNECT_MS = 2000;
 const MEDIA_RTT_TCP_CONFIRMATIONS = 2;
-const P2P_UNAVAILABLE_TTL_MS = 30000;
 const TOKEN_CACHE_MARGIN_MS = 30000;
 const viewerTokenCache = new Map();
-const p2pUnavailableUntil = new Map();
 let natProbeGraceMs = DEFAULT_NAT_PROBE_GRACE_MS;
 let startupSequence = 0;
 let startupTrace = null;
@@ -559,12 +566,14 @@ function startupMark(name, extra = '', trace = startupTrace, since = '', timesta
     const start = trace.marks.get(since);
     const duration = start === undefined ? '' : ` duration=${Math.round(elapsed - start)}ms since=${since}`;
     trace.marks.set(name, elapsed);
-    console.log(`[Startup] ${name} +${Math.round(elapsed)}ms (run=${trace.id}${duration})${extra ? ` ${extra}` : ''}`);
+    playbackDebugLog(`[Startup] ${name} +${Math.round(elapsed)}ms (run=${trace.id}${duration})${extra ? ` ${extra}` : ''}`);
     if (name === 'first-frame') {
         stopStartupMediaStats(trace);
         trace.finished = true;
-        const parts = [...trace.marks.entries()].map(([key, value]) => `${key}=${Math.round(value)}ms`);
-        console.log(`[Startup] total ${Math.round(elapsed)}ms (run=${trace.id}, ${parts.join(', ')})`);
+        const marks = playbackDebug ? [...trace.marks] : ['decision', 'pc-connected']
+            .filter(key => trace.marks.has(key)).map(key => [key, trace.marks.get(key)]);
+        const parts = marks.map(([key, value]) => `, ${key}=+${Math.round(value)}ms`);
+        console.log(`[Startup] total ${Math.round(elapsed)}ms (run=${trace.id}${parts.join('')})`);
     }
 }
 
@@ -673,51 +682,14 @@ function clearViewerTokenCache(ppcenter, appId, streamName) {
     viewerTokenCache.delete(tokenCacheKey(ppcenter, appId, streamName));
 }
 
-function p2pCacheKey(appId, streamName) {
-    return `${appId}/${streamName}`;
-}
-
-function isP2PKnownUnavailable(appId, streamName) {
-    if (!appId || !streamName) return false;
-    const key = p2pCacheKey(appId, streamName);
-    const until = p2pUnavailableUntil.get(key);
-    if (!until) return false;
-    if (Date.now() < until) return true;
-    p2pUnavailableUntil.delete(key);
-    return false;
-}
-
-function clearP2PKnownUnavailable(appId, streamName) {
-    if (!appId || !streamName) return;
-    p2pUnavailableUntil.delete(p2pCacheKey(appId, streamName));
-}
-
-function noteP2PDecision(playConfig, decision) {
-    if (!playConfig?.appId || !playConfig?.streamName || !decision) return;
-    const availability = decision.p2pAvailability;
-    if (decision.mode === 'p2p-connect' && decision.p2p) {
-        clearP2PKnownUnavailable(playConfig.appId, playConfig.streamName);
-        return;
-    }
-    if (availability?.publisherConnected === false ||
-        decision.reason === 'missing_publisher_probe') {
-        p2pUnavailableUntil.set(
-            p2pCacheKey(playConfig.appId, playConfig.streamName),
-            Date.now() + P2P_UNAVAILABLE_TTL_MS);
-    }
-}
-
-function shouldAttemptP2P(appId, streamName, codec) {
-    if (!preferP2P() || codec === 'hevc') return false;
-    if (sdkConfig().natProbe === false) return false;
-    if (isP2PKnownUnavailable(appId, streamName)) return false;
-    return true;
+function shouldAttemptP2P(codec) {
+    return preferP2P() && codec !== 'hevc' && sdkConfig().natProbe !== false;
 }
 
 // Mints a short-lived viewer token from appId+streamName via ppcenter's open
 // POST /v1/play/link (no appSecret in the browser), so a bare/`?appId=` page
 // can go through the normal ppcenter -> P2P/edge flow.
-async function mintViewerToken(ppcenter, appId, streamName, { force = false } = {}) {
+async function mintViewerToken(ppcenter, appId, streamName, { force = false, decision, signal } = {}) {
     const cacheEnabled = sdkConfig().tokenCache !== false;
     const key = tokenCacheKey(ppcenter, appId, streamName);
     if (cacheEnabled) {
@@ -735,15 +707,21 @@ async function mintViewerToken(ppcenter, appId, streamName, { force = false } = 
 
     const resp = await fetch(new URL('/v1/play/link', ppcenter).toString(), {
         method: 'POST',
+        signal,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ appId, streamName }),
+        body: JSON.stringify({ appId, streamName, decision }),
     });
     let body = null;
     try { body = await resp.json(); } catch { /* handled below */ }
     if (!resp.ok || !body?.txTime || !body?.txSecret) {
+        // Keep the existing authenticated route retry for a stream that isn't ready yet.
+        if (decision && resp.status === 503 && body?.code === 'no_edge_available') {
+            return mintViewerToken(ppcenter, appId, streamName, { force, signal });
+        }
         throw new Error(body?.message || `token request failed (status ${resp.status})`);
     }
 
+    if (body.decision !== undefined) validatePlayDecision(body.decision);
     const expiresAt = body.expiresAt || '';
     if (cacheEnabled) {
         let expiresAtMs = Date.parse(expiresAt);
@@ -757,7 +735,7 @@ async function mintViewerToken(ppcenter, appId, streamName, { force = false } = 
             });
         }
     }
-    return { txTime: body.txTime, txSecret: body.txSecret, expiresAt, cached: false };
+    return { txTime: body.txTime, txSecret: body.txSecret, expiresAt, cached: false, decision: body.decision };
 }
 
 function newClientId() {
@@ -1023,6 +1001,7 @@ let activePlaybackPathName = 'edge'; // 'edge' | 'p2p', for latency reporting
 // Name of the edge node currently serving this pull; empty for P2P.
 let activeEdgeNodeName = '';
 let playbackRace = null;
+let edgeTransportRace = null;
 let playRequestAbortController = null;
 let lastStats = { videoBytes: 0, audioBytes: 0, timestamp: 0 };
 // framesPerSecond is a browser snapshot and can swing sharply at a stats
@@ -1342,6 +1321,7 @@ let firstFrameAt = null;
 // learn about the first frame only from updateStats' 1Hz fps sample, which could
 // report a load time up to ~1s later than the actual first presented frame.
 let firstFrameCallbackArmed = false;
+let firstFrameCallbackId = null;
 // The edge path holds the media stream back until the connect-time RTT check
 // has decided whether this WHEP session stays on UDP or is re-negotiated over
 // TCP. Without this, a degraded UDP session shows a frame (and then restarts)
@@ -1416,8 +1396,12 @@ function armFirstVideoFrameCallback(generation) {
     if (typeof video.requestVideoFrameCallback !== 'function') return;
     firstFrameCallbackArmed = true;
     const trace = startupTrace;
-    video.requestVideoFrameCallback((now, metadata = {}) => {
-        if (generation !== readerGeneration) return;
+    const source = video.srcObject;
+    const callbackId = video.requestVideoFrameCallback((now, metadata = {}) => {
+        if (firstFrameCallbackId !== callbackId) return;
+        firstFrameCallbackId = null;
+        if (generation !== readerGeneration || video.srcObject !== source) return;
+        edgeTransportRace?.finish();
         lastVideoPlaybackPeer = playbackPeer();
         recordStartupPresentation(now, metadata, trace);
         const decode = Number.isFinite(metadata.processingDuration)
@@ -1429,6 +1413,7 @@ function armFirstVideoFrameCallback(generation) {
         }
         reportFirstPresentedFrame(activePlaybackPathName || 'edge');
     });
+    firstFrameCallbackId = callbackId;
 }
 
 // The startup ICE check finishes before the edge session is shown.
@@ -2119,13 +2104,13 @@ video.addEventListener('resize', () => {
         abrEngine.notifyLayerRendered();
     }
     const msg = `[Video] Resolution Changed: ${w}x${h}${elapsed}`;
-    console.log(`%c${msg}`, 'background: #222; color: #bada55; font-size: 16px; padding: 4px; border-radius: 4px;');
+    playbackDebugLog(msg);
     // showToast(msg);
 });
 
 video.addEventListener('loadedmetadata', () => {
     if (video.srcObject) startupMark('media-metadata-loaded', `readyState=${video.readyState}`, startupTrace, 'media-attached');
-    console.log(`[Video] Metadata loaded. Initial size: ${video.videoWidth}x${video.videoHeight}`);
+    playbackDebugLog(`[Video] Metadata loaded. Initial size: ${video.videoWidth}x${video.videoHeight}`);
 });
 
 video.addEventListener('loadeddata', () => {
@@ -2134,7 +2119,7 @@ video.addEventListener('loadeddata', () => {
 
 // ✅ NEW: Monitor video state for debugging
 video.addEventListener('waiting', () => {
-    console.log('[Video] State: WAITING (buffering)');
+    playbackDebugLog('[Video] State: WAITING (buffering)');
     // A stall means whatever the jitter buffer/network is doing is already
     // out of the catch-up controller's hands - don't fight browser-side
     // recovery with a stale 1.05x once it resumes.
@@ -2167,7 +2152,7 @@ function endPlaybackStall(now = Date.now()) {
 
 video.addEventListener('playing', () => {
     if (video.srcObject) startupMark('media-playing', `readyState=${video.readyState} hidden=${document.hidden}`, startupTrace, 'media-attached');
-    console.log('[Video] State: PLAYING');
+    playbackDebugLog('[Video] State: PLAYING');
     clearHeavyLagTimer();
     const now = Date.now();
     const heavy = lagTracker.stalledSince !== null && now - lagTracker.stalledSince > HEAVY_LAG_MS;
@@ -2178,7 +2163,7 @@ video.addEventListener('playing', () => {
 });
 
 video.addEventListener('pause', () => {
-    console.log('[Video] State: PAUSED');
+    playbackDebugLog('[Video] State: PAUSED');
     // A deliberate pause (or teardown) is not a stall.
     lagTracker.cancelStall();
     clearHeavyLagTimer();
@@ -2431,7 +2416,7 @@ layerSelect.addEventListener('change', (e) => {
 // play click with no useful information behind it.
 function updatePlaybackCodecStatus(codecType) {
     activePlaybackCodec = codecType;
-    console.log(`[Main] Playback codec: ${codecType}`);
+    playbackDebugLog(`[Main] Playback codec: ${codecType}`);
 }
 
 // Codec detection (codec-capability.mjs) is local and cached for the page
@@ -2496,11 +2481,11 @@ async function resolveEdgeWhepUrl(edgeStreamUrl) {
 // rather than spin on the same URL, re-mint the viewer token (its own TTL is
 // short) and re-resolve the play decision, then reconnect. Runs at most once
 // per playback generation; a second rejection just surfaces the error.
-async function handleEdgeAuthRejected(generation, err) {
+async function handleEdgeAuthRejected(generation, err, platform) {
     if (generation !== readerGeneration) return;
     console.warn('[Main] edge WHEP rejected:', err);
     const cfg = activePlayConfig;
-    if (edgeAuthRefreshed || !cfg || !cfg.ppcenter || !cfg.appId || !cfg.streamName) {
+    if (!platform || edgeAuthRefreshed || !cfg || !cfg.ppcenter || !cfg.appId || !cfg.streamName) {
         statsContainer.innerHTML = `<div style="color: red; text-align: center;">Error: ${err}</div>`;
         return;
     }
@@ -2514,43 +2499,105 @@ async function handleEdgeAuthRejected(generation, err) {
             console.warn('[Main] viewer token refresh failed; re-resolving with the existing token:', e && e.message);
         }
         if (generation !== readerGeneration) return;
-        await startFromPpcenter({ ...cfg, txTime, txSecret }, generation, {});
+        await startFromPpcenter({ ...cfg, txTime, txSecret }, generation);
     } catch (e) {
         if (generation !== readerGeneration) return;
         statsContainer.innerHTML = `<div style="color: red; text-align: center;">Error: ${e.message}</div>`;
     }
 }
 
-// Builds and connects a single WHEP session for the given (url, codecType)
-// pair. Returns nothing directly - success/failure surface through the
-// reader's onConnected/onError callbacks, same as before this function
-// existed; extracted from startStream() so the HEVC->H264 fallback (see
-// startStream) can call it a second time against a different URL/codec
-// without duplicating the whole reader setup.
-function negotiateAndConnect(generation, url, codecType) {
+// Platform WHEP starts a bounded transport trial for an uncached edge.
+// Custom WHEP and cached edges keep the single-reader path.
+function negotiateAndConnect(generation, url, codecType, platform) {
+    edgeTransportRace?.cancel();
     url = withInitialHeight(url);
     updatePlaybackCodecStatus(codecType);
     const trace = startupTrace;
-    const peerNumber = trace ? ++trace.peerCount : 0;
+    const rememberedTransport = platform && readRememberedIceTransport(url);
+    const race = platform && !rememberedTransport ? createEdgeTransportRace(url, generation) : null;
+    edgeTransportRace = race;
 
-    reader = new MediaMTXWebRTCReader({
-        url: url,
-        videoCodec: codecType,
-        maxBitrate: EDGE_MAX_BITRATE_KBPS, // initial bandwidth limit
-        // The direct path reads the OBS abs-timestamp SEI out of the encoded
-        // bitstream (attachSeiTimestampReader below), which needs the encoded
-        // transform - and it DOES consume it, so enabling it here is safe. See
-        // ppplayer.mjs's encodedInsertableStreams comment.
-        insertableStreams: true,
-        onTiming: (name, extra, since, attempt) => {
-            const prefix = `peer${peerNumber}.attempt${attempt}.`;
-            startupMark(prefix + name, extra, trace, since ? prefix + since : '');
-        },
-        // Check the ICE RTT as soon as ICE is connected (before DTLS) so a
-        // slow UDP path can be replaced by TCP earlier.
-        onICEConnected: (pc) => maybeEarlyTcpFallback(pc, generation),
-        onTrack: (evt) => {
-            if (generation !== readerGeneration) return;
+    const createReader = (transport) => {
+        const peerNumber = trace ? ++trace.peerCount : 0;
+        let leg, activatedPeer;
+        const isActive = () => generation === readerGeneration && reader === leg;
+        const tracks = [];
+        const onTrack = (evt) => {
+            if (!isActive()) return;
+            handleTrack(evt, leg, peerNumber);
+        };
+        const promote = () => {
+            if (generation !== readerGeneration || !leg.pc || activatedPeer === leg.pc) return;
+            activatedPeer = leg.pc;
+            if (reader !== leg) {
+                if (firstFrameCallbackId !== null) video.cancelVideoFrameCallback?.(firstFrameCallbackId);
+                firstFrameCallbackId = null;
+                firstFrameCallbackArmed = false;
+                reader = leg;
+                controlClient?.close();
+                controlClient = null;
+                edgeMediaAttachAllowed = false;
+                pendingEdgeMediaStream = null;
+                currentMediaStream = null;
+                video.srcObject = null;
+            }
+            for (const evt of tracks.splice(0)) onTrack(evt);
+            activate(leg);
+        };
+        leg = new MediaMTXWebRTCReader({
+            url,
+            platform,
+            transport,
+            transportTrial: race ? transport : null,
+            comparedTransports: Boolean(race),
+            rememberTransport: platform && !race,
+            videoCodec: codecType,
+            maxBitrate: EDGE_MAX_BITRATE_KBPS,
+            insertableStreams: true, // The selected reader consumes both tracks for SEI/audio.
+            onTiming: (name, extra, since, attempt) => {
+                const prefix = `peer${peerNumber}.attempt${attempt}.`;
+                startupMark(prefix + name, extra, trace, since ? prefix + since : '');
+            },
+            onICEConnected: (pc) => {
+                if (race?.pending()) race.sample(transport, pc);
+                else if (!platform && isActive()) maybeEarlyTcpFallback(pc, generation);
+            },
+            onPeerConnected: (pc) => {
+                if (race?.pending()) race.connected(transport, pc);
+                else if (race && isActive() && activePlaybackPath !== leg) promote();
+            },
+            onTrack: (evt) => {
+                if (race?.pending() && !race.isChosen(transport)) tracks.push(evt);
+                else onTrack(evt);
+            },
+            onError: (err, httpStatus) => {
+                tracks.length = 0;
+                if (transport === 'udp' && httpStatus && race?.pending()) race.finish();
+                if (race?.pending() && race.failed(transport)) return;
+                if (isActive()) handleError(err, httpStatus);
+            },
+            onStreamUnavailable: (err) => {
+                if (!isActive()) return;
+                console.warn('[Main] stream is offline (persistent 404); stopped retrying until a new play request:', err);
+                stopPlaySession('stream_unavailable');
+                if (statsContainer) {
+                    statsContainer.innerHTML = '<div style="color: #ff9800; text-align: center;">Stream offline - press Play to retry</div>';
+                }
+            },
+            onUnauthorized: (err) => {
+                if (transport === 'udp' && race?.pending()) race.finish();
+                if (race?.pending() && race.failed(transport)) return;
+                if (isActive()) handleEdgeAuthRejected(generation, err, platform);
+            },
+            onConnected: () => {
+                if (!race?.pending() && isActive()) promote();
+            },
+        });
+        race?.add(transport, leg, promote, () => { tracks.length = 0; });
+        return leg;
+    };
+
+    function handleTrack(evt, leg, peerNumber) {
             if (evt.track.kind === 'video') {
                 trace?.videoFrames.clear();
                 // A new video track means a new session/transport (including
@@ -2577,11 +2624,11 @@ function negotiateAndConnect(generation, url, codecType) {
             // received but never decoded (audible silence, zero samples).
             if (evt.track.kind === 'audio' && evt.receiver) {
                 if (attachPassthroughTransform(evt.receiver)) {
-                    console.log('[EncodedStreams] audio passthrough attached');
+                    playbackDebugLog('[EncodedStreams] audio passthrough attached');
                 }
             }
             if (evt.track.kind === 'video' && evt.receiver && evt.receiver !== seiReaderReceiver) {
-                const prefix = `peer${peerNumber}.attempt${reader.timingAttempt}.`;
+                const prefix = `peer${peerNumber}.attempt${leg.timingAttempt}.`;
                 if (attachSeiTimestampReader(evt.receiver, (ts) => {
                     reportP2PDelay(ts, 'sei');
                 }, activePlaybackCodec, (frame) => {
@@ -2589,12 +2636,12 @@ function negotiateAndConnect(generation, url, codecType) {
                     recordStartupVideoFrame(frame, prefix, trace);
                 })) {
                     seiReaderReceiver = evt.receiver;
-                    console.log('[SEI] abs-timestamp reader attached');
+                    playbackDebugLog('[SEI] abs-timestamp reader attached');
                 }
             }
-        },
-        onError: (err, httpStatus) => {
-            if (generation !== readerGeneration) return;
+    }
+
+    function handleError(err, httpStatus) {
             console.error("Reader Error:", err);
 
             // The edge answers 404 when nothing is published on the codec path
@@ -2607,7 +2654,7 @@ function negotiateAndConnect(generation, url, codecType) {
                 if (next) {
                     console.warn(`[Main] no stream on ${url}; trying ${next.url}`);
                     if (reader) reader.close();
-                    negotiateAndConnect(generation, next.url, next.codecType);
+                    negotiateAndConnect(generation, next.url, next.codecType, platform);
                     return;
                 }
             }
@@ -2623,50 +2670,34 @@ function negotiateAndConnect(generation, url, codecType) {
                 hevcFallbackUsed = true;
                 console.warn('[Main] HEVC negotiation failed, falling back to H264 once:', err);
                 const fallbackUrl = stripCodecTypeSegment(url);
-                negotiateAndConnect(generation, insertCodecTypeSegment(fallbackUrl, 'h264'), 'h264');
+                reader?.close();
+                negotiateAndConnect(generation, insertCodecTypeSegment(fallbackUrl, 'h264'), 'h264', platform);
                 return;
             }
 
             statsContainer.innerHTML = `<div style="color: red; text-align: center;">Error: ${err}</div>`;
             // Report the failed connection (no frame ever arrived on this path).
             reportPlayOutcome(activePlayConfig, activePlaybackPathName || 'edge', { isOK: false, reason: String(err) });
-        },
-        onStreamUnavailable: (err) => {
-            // The reader hit STREAM_GONE_MAX_404 consecutive 404s: the path no
-            // longer exists (publisher stopped), so retrying it cannot help.
-            // It has already stopped its internal loop; surface that and leave
-            // the retry to a new Play/Start request.
-            if (generation !== readerGeneration) return;
-            console.warn('[Main] stream is offline (persistent 404); stopped retrying until a new play request:', err);
-            stopPlaySession('stream_unavailable');
-            if (statsContainer) {
-                statsContainer.innerHTML = '<div style="color: #ff9800; text-align: center;">Stream offline - press Play to retry</div>';
-            }
-        },
-        onUnauthorized: (err) => {
-            // The edge rejected our WHEP URL (401/403) - almost certainly the
-            // playback token's txTime expired (edgeStreamUrl TTL is 8h). The
-            // reader has stopped its internal retry; re-mint and reconnect.
-            if (generation !== readerGeneration) return;
-            handleEdgeAuthRejected(generation, err);
-        },
-        onConnected: () => {
-            if (generation !== readerGeneration || !reader) return;
-            activePlaybackPath = reader;
-            activePlaybackPathName = 'edge';
-            applyPlayoutBuffer(reader.pc, bufferMs);
-            const sessionId = reader.sessionId;
-            console.log(`[Glue] WHEP Connected. SessionID: ${sessionId}`);
-            startupMark('whep-connected');
-            if (window.parent) window.parent.postMessage('mmxplayer-connected', '*');
-            if (sessionId) {
-                openControlClientWhenConnected(reader, url, sessionId, generation);
-            } else {
-                edgeMediaAttachAllowed = true;
-                if (pendingEdgeMediaStream) attachEdgeMedia(pendingEdgeMediaStream, generation);
-            }
+    }
+
+    function activate(reader) {
+        activePlaybackPath = reader;
+        activePlaybackPathName = 'edge';
+        applyPlayoutBuffer(reader.pc, bufferMs);
+        const sessionId = reader.sessionId;
+        playbackDebugLog(`[Glue] WHEP Connected. SessionID: ${sessionId}`);
+        startupMark('whep-connected');
+        if (window.parent) window.parent.postMessage('mmxplayer-connected', '*');
+        if (sessionId) {
+            openControlClientWhenConnected(reader, url, sessionId, generation);
+        } else {
+            edgeMediaAttachAllowed = true;
+            if (pendingEdgeMediaStream) attachEdgeMedia(pendingEdgeMediaStream, generation);
         }
-    });
+    }
+
+    reader = createReader(race ? 'udp' : rememberedTransport || undefined);
+    if (race) createReader('tcp');
 }
 
 // mmx only accepts the ABR control WebSocket once the WHEP session's own
@@ -2721,13 +2752,101 @@ function logSelectedCandidatePair(pc) {
         const rttMs = Number.isFinite(pair.currentRoundTripTime) && pair.currentRoundTripTime > 0
             ? pair.currentRoundTripTime * 1000 : null;
         const protocol = String((remote && remote.protocol) || (local && local.protocol) || '').toLowerCase();
-        console.log('[ICE] selected pair:', {
+        playbackDebugLog('[ICE] selected pair:', {
             local: label(local),
             remote: label(remote),
             currentRoundTripTimeMs: rttMs,
         });
         return { rttMs, protocol, incomingBps: pair.availableIncomingBitrate };
     }).catch(() => null);
+}
+
+function createEdgeTransportRace(url, generation) {
+    const legs = {};
+    let chosen;
+    let done = false;
+    const pending = () => !done && generation === readerGeneration;
+    const timer = setTimeout(() => {
+        if (!pending()) return finish(null, false);
+        if (!chosen && legs.tcp?.ready) {
+            chosen = 'tcp';
+            legs.tcp.promote();
+        }
+        finish(chosen || 'udp');
+    }, 2500);
+
+    function finish(transport = chosen, cache = true) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (edgeTransportRace === race) edgeTransportRace = null;
+        for (const [name, leg] of Object.entries(legs)) {
+            if (name === transport) {
+                leg.reader.conf.transportTrial = null;
+                leg.reader.conf.rememberTransport = true;
+            } else {
+                leg.reader.close();
+                leg.clearTracks();
+            }
+        }
+        if (cache && transport && legs[transport]?.ready) {
+            rememberIceTransport(url, transport);
+            console.log(`[ICE] startup transport=${transport}`, { udpRttMs: legs.udp?.rtt ?? null, tcpRttMs: legs.tcp?.rtt ?? null });
+        }
+    }
+
+    function evaluate() {
+        if (!pending()) return;
+        const { udp, tcp } = legs;
+        if (!udp || !tcp) return;
+        const tcpWins = tcp.ready && (udp.failed ||
+            (udp.rtt > 0 && tcp.rtt > 0 && udp.rtt - tcp.rtt >= 100 && tcp.rtt <= udp.rtt * 0.7));
+        if (tcpWins) {
+            chosen = 'tcp';
+            tcp.promote();
+            finish('tcp');
+        } else if (udp.ready && !chosen) {
+            chosen = 'udp';
+            udp.promote();
+            if (tcp.failed) finish('udp');
+        }
+    }
+
+    const race = {
+        pending,
+        isChosen: name => chosen === name,
+        add(name, reader, promote, clearTracks) { legs[name] = { reader, promote, clearTracks }; },
+        sample(name, pc) {
+            logSelectedCandidatePair(pc).then((sample) => {
+                if (!pending() || legs[name]?.reader.pc !== pc || sample?.protocol !== name || !(sample.rttMs > 0)) return;
+                legs[name].rtt = sample.rttMs;
+                evaluate();
+            });
+        },
+        connected(name, pc) {
+            if (!pending() || legs[name]?.reader.pc !== pc) return;
+            legs[name].ready = true;
+            legs[name].failed = false;
+            race.sample(name, pc);
+            evaluate();
+        },
+        failed(name) {
+            legs[name].failed = true;
+            legs[name].ready = false;
+            legs[name].rtt = null;
+            if (name === 'tcp') legs.tcp.reader.close();
+            if (name === 'udp' && chosen === 'udp') chosen = undefined;
+            if (name === 'tcp' && chosen === 'udp') finish('udp');
+            else if (legs.udp?.failed && legs.tcp?.failed) {
+                finish('udp', false);
+                return name !== 'udp';
+            } else evaluate();
+            return name === 'tcp' || chosen === 'tcp';
+        },
+        finish() { finish(chosen || 'udp'); },
+        cancel() { finish(null, false); },
+    };
+    return race;
 }
 
 function observeTelemetryIce(pc, pair, byId) {
@@ -2754,7 +2873,7 @@ function shouldTryTcp(selected, threshold) {
 
 function retryStartupOverTcp(reader, selected) {
     const threshold = clampTcpFallbackRtt(sdkConfig().tcpFallbackRttMs);
-    if (!shouldTryTcp(selected, threshold) || reader.forceTcp || reader.tcpFallbackAttempted ||
+    if (firstFrameAt !== null || !shouldTryTcp(selected, threshold) || reader.forceTcp || reader.tcpFallbackAttempted ||
         reader.lastAnswerHasTcp !== true || !reader.canSwitchTransport()) return false;
 
     console.warn(`[ICE] selected UDP RTT ${Math.round(selected.rttMs)}ms > ${threshold}ms; retrying over TCP`);
@@ -2787,7 +2906,12 @@ function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) 
         logSelectedCandidatePair(pc).then((selected) => {
             if (generation !== readerGeneration || reader !== activePlaybackPath || reader.pc !== pc) return;
             startupMark('selected-pair-check-ready', '', trace, 'selected-pair-check-start');
-            if (retryStartupOverTcp(reader, selected)) return;
+            if (!reader.conf.platform && retryStartupOverTcp(reader, selected)) return;
+            if (reader.conf.platform && !reader.conf.comparedTransports &&
+                selected?.rttMs > clampTcpFallbackRtt(sdkConfig().tcpFallbackRttMs)) {
+                // Re-measure on the next play without interrupting this one.
+                rememberIceTransport(whepUrl, null);
+            }
             edgeMediaAttachAllowed = true;
             if (pendingEdgeMediaStream) attachEdgeMedia(pendingEdgeMediaStream, generation);
             initControlClient(whepUrl, sessionId);
@@ -2810,6 +2934,8 @@ function resetSessionState() {
     currentMediaStream = null;
     firstFrameDecoded = false;
     firstFrameCallbackArmed = false;
+    if (firstFrameCallbackId !== null) video.cancelVideoFrameCallback?.(firstFrameCallbackId);
+    firstFrameCallbackId = null;
     edgeMediaAttachAllowed = false;
     pendingEdgeMediaStream = null;
     lastP2PDelayMs = null;
@@ -2946,22 +3072,14 @@ async function startStream(forceManual = false) {
         const { appId, streamName } = manual;
         console.log(`[Main] playing Stream box: ${appId}/${streamName}` +
             (manual.codec ? `/${manual.codec}` : '') + ` @ ${ppcenter}`);
-        // The STUN half of the NAT probe needs no token - only its ppcenter
-        // submission does (see submitNatProbe) - so start it before the token
-        // round trip and overlap the two instead of paying them back to back.
-        const natProbeStartedAt = performance.now();
-        const natGatherPromise = shouldAttemptP2P(appId, streamName, manual.codec) ? gatherNatProbe(ppcenter) : null;
         try {
-            const token = await mintViewerToken(ppcenter, appId, streamName);
-            const { txTime, txSecret } = token;
-            startupMark('token', token.cached ? '(cached)' : '(minted)', trace);
-            if (generation !== readerGeneration) return;
             startTimeSync(ppcenter);
             await startFromPpcenter({
-                ppcenter, appId, streamName, txTime, txSecret,
-                clientId: newClientId(), requestRegion: '', natProbeId: '',
-            }, generation, { natGatherPromise, natProbeStartedAt });
+                ppcenter, appId, streamName, codec: manual.codec,
+                clientId: newClientId(), requestRegion: '',
+            }, generation);
         } catch (error) {
+            if (generation !== readerGeneration) return;
             console.warn('[Main] Stream box playback failed:', error);
             showLinkNotice(`could not start ${appId}/${streamName} (${error.message})`);
         }
@@ -3018,7 +3136,7 @@ async function startDirectWhepUrl(rawUrl, generation, ppcenter) {
             if (generation !== readerGeneration) return;
             activePlayConfig = {
                 ppcenter, appId, streamName, txTime, txSecret,
-                clientId: newClientId(), requestRegion: '', natProbeId: '',
+                clientId: newClientId(), requestRegion: '',
             };
         } catch (error) {
             console.warn('[Main] preview viewer token unavailable; preview will not be counted:', error && error.message);
@@ -3027,7 +3145,7 @@ async function startDirectWhepUrl(rawUrl, generation, ppcenter) {
 
     if (generation !== readerGeneration) return;
     statsContainer.innerHTML = '<div style="color: #00bcd4; text-align: center;">Connecting WHEP...</div>';
-    negotiateAndConnect(generation, rawUrl, codecType);
+    negotiateAndConnect(generation, rawUrl, codecType, isPlatformWhepUrl(rawUrl));
     lastStats.timestamp = Date.now();
     statsInterval = setInterval(updateStats, 1000);
 }
@@ -3074,25 +3192,7 @@ function startTimeSync(ppcenter) {
     });
 }
 
-// Waiting out the NAT probe's full worst case (nat-probe.mjs caps ICE
-// gathering at 5000ms) before even asking ppcenter for a play decision means
-// every viewer pays that tax up front - including whenever it ends up
-// edge-only anyway, which is exactly what happens when the probe is merely
-// slow: ppcenter already treats a play request with no natProbeId as "decide
-// without it" (PLY-002, the same fallback a failed/errored probe hits today),
-// so there is nothing gained by blocking Edge behind a probe that hasn't
-// finished. The probe is capped here at NAT_PROBE_GRACE_MS instead: if it
-// hasn't resolved by then, the play request goes out with whatever
-// natProbeId is (or isn't) available, and the probe keeps running
-// unawaited - submitNatProbe posts its result to ppcenter itself, so a
-// late resolution still lands in ppcenter's observation store for a future
-// attempt (a retry, or the next stream switch), it is just too late to help
-// this one. See docs/test/ppcdn-debug-log.md's 2026-09-22 entry.
-//
-// Note the probe is gather (token-free, local) + submit (needs the token): the
-// gather half can therefore be started before the viewer token is even minted,
-// which the bare-page path does to overlap the two - see startStream.
-async function startFromPpcenter(playConfig, generation, { natGatherPromise = null, natProbeStartedAt = 0 } = {}) {
+async function startFromPpcenter(playConfig, generation) {
     const trace = startupTrace;
     const cfg = sdkConfig();
     if (cfg.natProbeGraceMs !== undefined) natProbeGraceMs = clampNatProbeGrace(cfg.natProbeGraceMs);
@@ -3111,98 +3211,88 @@ async function startFromPpcenter(playConfig, generation, { natGatherPromise = nu
     // console preview) must go straight to the edge instead of a doomed P2P
     // attempt - requesting without the p2p capability makes ppcenter answer
     // edge-only.
-    const p2pKnownUnavailable = isP2PKnownUnavailable(playConfig.appId, playConfig.streamName);
-    const wantP2P = shouldAttemptP2P(playConfig.appId, playConfig.streamName, manualStream?.codec);
-    let natProbeId = null;
-    if (!wantP2P) {
-        startupMark('nat-probe', p2pKnownUnavailable ? '(skipped: p2p unavailable)' : '(skipped)', trace);
-        if (p2pKnownUnavailable) {
-            console.log('[P2P] known unavailable for this stream; requesting edge-only without NAT probe');
-        }
-    }
-    if (wantP2P) {
-        // PLY-002: report the NAT observation so ppcenter can judge whether a
-        // direct connection is even worth attempting. Non-fatal - a failed or
-        // still-running probe just means ppcenter decides without it and
-        // most likely says edge-only.
-        //
-        // The viewer's observation must be kind="player" (the publisher
-        // observation comes from ppobs; a mislabelled player probe fails
-        // eligibility as an identity mismatch). streamName is still sent
-        // because the viewer token is signed over appId/streamName and
-        // ppcenter verifies it from this field.
-        //
-        // Gather and submit are split so the (token-free) gather can already
-        // be running by the time this function is entered - the bare-page
-        // path starts it before minting the viewer token (see startStream).
-        // natGatherPromise is that pre-started gather, if any; otherwise the
-        // gather starts here.
-        const probeStartedAt = natProbeStartedAt || performance.now();
-        const gather = natGatherPromise || gatherNatProbe(playConfig.ppcenter);
-        const probePromise = gather.then((gathered) => submitNatProbe({
-            ppcenter: playConfig.ppcenter,
-            appId: playConfig.appId,
-            txTime: playConfig.txTime,
-            txSecret: playConfig.txSecret,
-            clientId: playConfig.clientId,
-            streamName: playConfig.streamName,
-            kind: 'player',
-            gathered,
-        })).then((probe) => {
-            // Keep the probe's public IPv4 for the pull-stream report.
-            if (probe?.ipv4) playReportIpv4 = probe.ipv4;
-            return probe?.probeId || null;
-        }).catch(() => null);
-        // Logged unconditionally, even when it resolves after the grace
-        // window below has already moved on - a probeId that shows up here
-        // but never made it into a play/requests call is exactly the
-        // signature of a slow/unreachable STUN server, which is otherwise
-        // invisible from the console (see nat-probe.mjs's own STUN choice).
-        probePromise.then((id) => {
-            const elapsedMs = Math.round(performance.now() - probeStartedAt);
-            console.log(id
-                ? `[P2P] NAT probe resolved in ${elapsedMs}ms: ${id}`
-                : `[P2P] NAT probe found no usable candidate (${elapsedMs}ms)`);
-        });
-        const grace = new Promise((resolve) => setTimeout(() => resolve(null), natProbeGraceMs));
-        natProbeId = await Promise.race([probePromise, grace]);
-        startupMark('nat-probe', natProbeId ? '(ready)' : '(timeout)', trace);
-        if (!natProbeId) {
-            console.log(`[P2P] NAT probe still pending after the ${natProbeGraceMs}ms grace window; requesting playback without it`);
-        }
-        if (generation !== readerGeneration) return;
-    }
+    const wantP2P = shouldAttemptP2P(playConfig.codec || manualStream?.codec);
 
     const abortController = new AbortController();
+    const { signal } = abortController;
     playRequestAbortController = abortController;
+    const isCurrent = () => !signal.aborted && playRequestAbortController === abortController && generation === readerGeneration;
     try {
-        startupMark('decision-request-start', '', trace);
-        const decision = await requestPlayDecisionWithRetry(playConfig, {
-            signal: abortController.signal,
-            natProbeId,
+        let initialDecision;
+        if (!playConfig.txTime || !playConfig.txSecret) {
+            startupMark('play-link-start', '', trace);
+            const token = await mintViewerToken(playConfig.ppcenter, playConfig.appId, playConfig.streamName, {
+                signal, decision: { codec: playConfig.codec, requestRegion: playConfig.requestRegion, preferP2P: wantP2P },
+            });
+            if (!isCurrent()) return;
+            const { txTime, txSecret } = token;
+            playConfig = activePlayConfig = { ...playConfig, txTime, txSecret };
+            initialDecision = token.decision;
+            startupMark('token', token.cached ? '(cached)' : initialDecision ? '(minted with decision)' : '(minted)', trace);
+        }
+        const decisionStart = initialDecision ? 'play-link-start' : 'decision-request-start';
+        if (!initialDecision) startupMark('decision-request-start', '', trace);
+        let decision = initialDecision || await requestPlayDecisionWithRetry(playConfig, {
+            signal,
             preferP2P: wantP2P,
             onRetry: (attempt) => {
                 // Transient no_edge_available: ppcenter hasn't seen the
                 // stream's Origin yet (publisher just (re)connected or
                 // switched transport). Show it as progress rather than a
                 // failure - the retry usually succeeds within a few seconds.
-                if (generation !== readerGeneration) return;
+                if (!isCurrent()) return;
                 statsContainer.innerHTML = `<div style="color: #00bcd4; text-align: center;">Waiting for stream... (retry ${attempt})</div>`;
             },
         });
-        if (playRequestAbortController !== abortController || generation !== readerGeneration) return;
-        playRequestAbortController = null;
+        if (!isCurrent()) return;
+
+        // Older backends omit the flag: keep their edge route, not a speculative probe.
+        if (wantP2P && decision.p2pProbeRequired === true) {
+            const probeController = new AbortController();
+            const abortProbe = () => probeController.abort();
+            signal.addEventListener('abort', abortProbe, { once: true });
+            const grace = setTimeout(abortProbe, natProbeGraceMs);
+            const probeSignal = probeController.signal;
+            const cancelled = new Promise(resolve => probeSignal.addEventListener('abort', () => resolve(null), { once: true }));
+            let probe;
+            try {
+                probe = await Promise.race([cancelled, (async () => {
+                    const gathered = await gatherNatProbe({ signal: probeSignal });
+                    if (!isCurrent() || probeSignal.aborted) return null;
+                    return submitNatProbe({ ...playConfig, kind: 'player', gathered, signal: probeSignal });
+                })()]);
+            } catch (error) {
+                if (isCurrent()) console.warn('[P2P] NAT probe failed:', error);
+            } finally {
+                clearTimeout(grace);
+                signal.removeEventListener('abort', abortProbe);
+            }
+            if (!isCurrent()) return;
+            startupMark('nat-probe', probe?.probeId ? '(ready)' : probeSignal.aborted ? '(timeout)' : '(unavailable)', trace);
+            if (probe?.probeId) {
+                if (probe.ipv4) playReportIpv4 = probe.ipv4;
+                try {
+                    // Only one allocation attempt: a usable edge route is already in hand.
+                    decision = await requestPlayDecision(playConfig, { signal, natProbeId: probe.probeId });
+                } catch (error) {
+                    if (!isCurrent()) return;
+                    console.warn('[P2P] allocation failed; using the initial edge route:', error);
+                }
+            }
+        } else {
+            startupMark('nat-probe', '(skipped)', trace);
+        }
+        if (!isCurrent()) return;
         const availability = decision.p2pAvailability;
-        console.log(`[P2P] ppcenter decision: mode=${decision.mode}` +
+        playbackDebugLog(`[P2P] ppcenter decision: mode=${decision.mode}` +
             `, p2pAvailable=${decision.p2pAvailable !== false}` +
             (availability ? `, publisherConnected=${availability.publisherConnected}` +
                 `, slotsFree=${availability.publisherSlotsFree}/${availability.publisherSlotsMax}` : '') +
-            (decision.p2p ? `, stunServers=${JSON.stringify(decision.p2p.stunServers || [])}` : ' (no p2p block offered)') +
+            (decision.p2p ? `, stunServer=${PLATFORM_STUN_URL}` : ' (no p2p block offered)') +
             (decision.reason ? `, reason=${decision.reason}` : '') +
             (decision.publisherNat ? `, publisherNat=${decision.publisherNat}` : '') +
             (decision.playerNat ? `, playerNat=${decision.playerNat}` : ''));
-        startupMark('decision', `(mode=${decision.mode})`, trace, 'decision-request-start');
-        noteP2PDecision(playConfig, decision);
+        startupMark('decision', `(mode=${decision.mode})`, trace, decisionStart);
         playOutcomeCondition = {
             reason: decision.reason,
             publisherNat: decision.publisherNat,
@@ -3218,13 +3308,15 @@ async function startFromPpcenter(playConfig, generation, { natGatherPromise = nu
             startP2PPlayback: (d) => startP2PPlayback(d, generation, playConfig),
         });
     } catch (error) {
-        if (error.name === 'AbortError' || generation !== readerGeneration) return;
+        if (error.name === 'AbortError' || !isCurrent()) return;
         if (/401|403|invalid_viewer_token|viewer_token_expired/i.test(error.message || '')) {
             clearViewerTokenCache(playConfig.ppcenter, playConfig.appId, playConfig.streamName);
         }
         console.error('Play request failed:', error);
         statsContainer.innerHTML = `<div style="color: red; text-align: center;">Error: ${error.message}</div>`;
         reportPlayOutcome(playConfig, 'edge', { isOK: false, reason: error.message });
+    } finally {
+        if (playRequestAbortController === abortController) playRequestAbortController = null;
     }
 }
 
@@ -3241,7 +3333,7 @@ async function startDirectStream(edgeStreamUrl, generation) {
     if (generation !== readerGeneration) return; // superseded while awaiting codec detection
     startupMark('codec-ready', '', trace, 'codec-wait-start');
     codecPathFallback = true;
-    negotiateAndConnect(generation, url, codecType);
+    negotiateAndConnect(generation, url, codecType, true);
 
     lastStats.timestamp = Date.now();
     statsInterval = setInterval(updateStats, 1000);
@@ -3556,7 +3648,7 @@ function initControlClient(whepUrl, sessionId) {
         },
         onTracksInfo: (tracks, activeId) => {
             startupMark('control-tracks-ready', '', trace, 'control-ws-start');
-            console.log("[UI] Received Tracks Info:", tracks);
+            playbackDebugLog("[UI] Received Tracks Info:", tracks);
             
             // [Key fix] Pass the real video width to the ABR engine to detect the actual initial layer
             const currentVideoWidth = video.videoWidth || 0;
@@ -3903,6 +3995,10 @@ function updateLayerSelectUI(tracks, activeId) {
 
 function stopStream() {
     stopStartupMediaStats(startupTrace);
+    if (firstFrameCallbackId !== null) video.cancelVideoFrameCallback?.(firstFrameCallbackId);
+    firstFrameCallbackId = null;
+    const transportRace = edgeTransportRace;
+    transportRace?.cancel();
     closeWarmSession();
     // Close the online viewer session before tearing down the connection, so
     // the console list updates immediately instead of after the heartbeat
@@ -3929,7 +4025,7 @@ function stopStream() {
     playbackRace = null;
     if (race) {
         race.stop();
-    } else if (reader) {
+    } else if (reader && !transportRace) {
         reader.close();
     }
     reader = null;
@@ -4190,6 +4286,7 @@ async function updateStats() {
         // expected — not a stall. Once normal playback is established, the
         // watchdog detects the real stuck-while-receiving scenario.
         if (fps > 0) {
+            if (typeof video.requestVideoFrameCallback !== 'function') edgeTransportRace?.finish();
             firstFrameDecoded = true;
             if (!videoPaused && (abrFps > 0 || lastVideoPlaybackPeer === null)) lastVideoPlaybackPeer = pc;
             // First decoded video frame: report the connection success (with a
@@ -4254,7 +4351,7 @@ async function updateStats() {
             reader && activePlaybackPath === reader &&
             reader.state === 'running' && reader.pc &&
             reader.pc.connectionState === 'connected';
-        if (edgeReaderConnected && isVideoActive &&
+        if (edgeReaderConnected && isVideoActive && !reader.conf.transportTrial &&
             !reader.forceTcp && reader.lastAnswerHasTcp === true &&
             Number.isFinite(rttMs) && rttMs > MEDIA_RTT_TCP_RECONNECT_MS &&
             reader.canSwitchTransport()) {
@@ -4552,6 +4649,7 @@ function parkWarmSession() {
     if (streamParked) return true;
     if (!reader && !playbackRace && !activePlaybackPath) return false;
     if (!currentMediaStream || !sdkLastPlayOptions) return false;
+    edgeTransportRace?.finish();
 
     closeWarmSession();
     stopPlaySession('client_stopped');
@@ -4751,25 +4849,14 @@ async function apiPlay(input = {}) {
     pendingQualityTarget = opts.quality !== undefined ? opts.quality : null;
     ensurePlaybackCodec();
 
-    const natProbeStartedAt = performance.now();
-    const natGatherPromise = shouldAttemptP2P(appId, streamName, codec) ? gatherNatProbe(ppcenter) : null;
-
     try {
-        let { txTime, txSecret } = opts;
-        let tokenCached = false;
-        const tokenProvided = !!(txTime && txSecret);
-        if (!tokenProvided) {
-            const token = await mintViewerToken(ppcenter, appId, streamName);
-            ({ txTime, txSecret } = token);
-            tokenCached = !!token.cached;
-        }
-        startupMark('token', tokenProvided ? '(provided)' : (tokenCached ? '(cached)' : '(minted)'), trace);
-        if (generation !== readerGeneration) return false;
+        const { txTime, txSecret } = opts;
+        if (txTime && txSecret) startupMark('token', '(provided)', trace);
         startTimeSync(ppcenter);
         await startFromPpcenter({
-            ppcenter, appId, streamName, txTime, txSecret,
-            clientId: newClientId(), requestRegion: '', natProbeId: '',
-        }, generation, { natGatherPromise, natProbeStartedAt });
+            ppcenter, appId, streamName, codec, txTime, txSecret,
+            clientId: newClientId(), requestRegion: '',
+        }, generation);
         return true;
     } catch (error) {
         console.warn('[Main] SDK playback failed:', error);
@@ -4842,9 +4929,6 @@ function apiSwitchQuality(target) {
 function apiConnectP2P(enabled = true) {
     const on = enabled !== false;
     if (p2pCheckbox) p2pCheckbox.checked = on;
-    if (on && sdkLastPlayOptions?.appId && sdkLastPlayOptions?.streamName) {
-        clearP2PKnownUnavailable(sdkLastPlayOptions.appId, sdkLastPlayOptions.streamName);
-    }
     if (sdkLastPlayOptions) {
         sdkLastPlayOptions = { ...sdkLastPlayOptions, p2p: on };
         if (reader || playbackRace || activePlaybackPath) {
@@ -4987,23 +5071,22 @@ const MAX_TRANSPORT_SWITCHES = 2;
 const TRANSPORT_STABLE_RESET_MS = 15000;
 
 // Remember which ICE transport actually connected last. The next WHEP
-// connection starts with it (TCP-only or UDP-preferred SDP) for 30 minutes,
-// so a network that needs TCP is not rediscovered by failing UDP first on
-// every reload. Any later successful connection refreshes both values.
-const ICE_TRANSPORT_STORAGE_KEY = 'pplayer.iceTransport.v1';
+// platform connection to the same edge starts with it for 30 minutes.
+const ICE_TRANSPORT_STORAGE_KEY = 'pplayer.iceTransport.v2:';
 const ICE_TRANSPORT_TTL_MS = 30 * 60 * 1000;
 
-function readRememberedIceTransport() {
+function readRememberedIceTransport(url) {
     try {
         if (typeof localStorage === 'undefined') return null;
-        const raw = localStorage.getItem(ICE_TRANSPORT_STORAGE_KEY);
+        const key = ICE_TRANSPORT_STORAGE_KEY + new URL(url).origin;
+        const raw = localStorage.getItem(key);
         if (!raw) return null;
         const saved = JSON.parse(raw);
         if (!saved || (saved.transport !== 'tcp' && saved.transport !== 'udp')) {
             return null;
         }
         if (!Number.isFinite(saved.expiresAt) || Date.now() >= saved.expiresAt) {
-            localStorage.removeItem(ICE_TRANSPORT_STORAGE_KEY);
+            localStorage.removeItem(key);
             return null;
         }
         return saved.transport;
@@ -5012,11 +5095,16 @@ function readRememberedIceTransport() {
     }
 }
 
-function rememberIceTransport(transport) {
+function rememberIceTransport(url, transport) {
     try {
-        if (transport !== 'tcp' && transport !== 'udp') return;
         if (typeof localStorage === 'undefined') return;
-        localStorage.setItem(ICE_TRANSPORT_STORAGE_KEY, JSON.stringify({
+        const key = ICE_TRANSPORT_STORAGE_KEY + new URL(url).origin;
+        if (!transport) {
+            localStorage.removeItem(key);
+            return;
+        }
+        if (transport !== 'tcp' && transport !== 'udp') return;
+        localStorage.setItem(key, JSON.stringify({
             transport,
             expiresAt: Date.now() + ICE_TRANSPORT_TTL_MS,
         }));
@@ -5064,7 +5152,7 @@ function preferUdpSdp(sdp, label) {
         kept.push(line);
     }
     if (dropped > 0) {
-        console.warn(`[${label}] UDP preferred: kept ${udp} UDP candidate(s), ` +
+        playbackDebugLog(`[${label}] UDP preferred: kept ${udp} UDP candidate(s), ` +
             `discarded ${dropped} non-UDP (TCP) candidate(s)`);
     }
     return kept.join('\r\n');
@@ -5104,7 +5192,7 @@ function tcpOnlySdp(sdp, label) {
         kept.push(line);
     }
     if (dropped > 0) {
-        console.warn(`[${label}] TCP-only: discarded ${dropped} non-TCP candidate(s)`);
+        playbackDebugLog(`[${label}] TCP-only: discarded ${dropped} non-TCP candidate(s)`);
     }
     return kept.join('\r\n');
 }
@@ -5203,7 +5291,7 @@ class MMXControlClient {
         const cleanHost = wsHost.split(':')[0];
         this.wsUrl = `${wsProtocol}//${cleanHost}:${wsPort}/ws/control?session_id=${sessionId}&path=${encodeURIComponent(pathName)}`;
 
-        console.log(`[WS] Path: ${pathName}, URL: ${this.wsUrl}`);
+        playbackDebugLog(`[WS] Path: ${pathName}, URL: ${this.wsUrl}`);
         
         this.connect();
     }
@@ -5212,12 +5300,12 @@ class MMXControlClient {
         // Clear any previous reconnect timer
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
 
-        console.log(`[WS] Connecting...`);
+        playbackDebugLog(`[WS] Connecting...`);
         this.attemptOpened = false;
         this.ws = new WebSocket(this.wsUrl);
 
         this.ws.onopen = () => {
-            console.log('[WS] Connected');
+            playbackDebugLog('[WS] Connected');
             // Connected; reset the intentional-close flag
             this.isIntentionalClose = false;
             this.attemptOpened = true;
@@ -5238,7 +5326,7 @@ class MMXControlClient {
         };
 
         this.ws.onclose = (e) => {
-            console.log(`[WS] Closed (Code: ${e.code}, Reason: ${e.reason})`);
+            playbackDebugLog(`[WS] Closed (Code: ${e.code}, Reason: ${e.reason})`);
             this.stopHeartbeat();
             
             if (this.callbacks.onDisconnected) this.callbacks.onDisconnected();
@@ -5308,7 +5396,7 @@ class MMXControlClient {
                 break;
 
             case 'LAYER_SWITCHED':
-                console.log(`[WS] Layer switched to Track ID: ${data.current_track_id}`);
+                playbackDebugLog(`[WS] Layer switched to Track ID: ${data.current_track_id}`);
                 if (this.callbacks.onLayerSwitched) {
                     this.callbacks.onLayerSwitched(data.current_track_id);
                 }
@@ -5382,7 +5470,7 @@ class MMXControlClient {
             }
         };
         
-        console.log(`[WS] Sending SELECT_LAYER id=${trackId} reason=${reason}`);
+        playbackDebugLog(`[WS] Sending SELECT_LAYER id=${trackId} reason=${reason}`);
         this.ws.send(JSON.stringify(msg));
     }
 
@@ -5398,7 +5486,7 @@ class MMXControlClient {
             timestamp: Math.floor(Date.now() / 1000),
             data: { auto: !!auto }
         }));
-        console.log(`[WS] Sending SET_ABR_MODE auto=${!!auto}`);
+        playbackDebugLog(`[WS] Sending SET_ABR_MODE auto=${!!auto}`);
         return true;
     }
 
@@ -5494,7 +5582,7 @@ class MediaMTXWebRTCReader {
     // Start with the transport that last connected successfully (30min TTL);
     // otherwise UDP preference. A one-shot startup retry can still explicitly
     // select TCP when the current session supports it.
-    this.forceTcp = readRememberedIceTransport() === 'tcp';
+    this.forceTcp = (conf.transport || (conf.platform && readRememberedIceTransport(conf.url))) === 'tcp';
     // Whether the last answer advertised a TCP candidate; the RTT fallback
     // only switches when the edge actually offers TCP.
     this.lastAnswerHasTcp = false;
@@ -5562,7 +5650,7 @@ class MediaMTXWebRTCReader {
     }
     if (videoIndex !== -1) {
       lines.splice(videoIndex + 1, 0, `b=AS:${bitrate}`);
-      console.log(`[SDP] Added bandwidth limit b=AS:${bitrate}`);
+      playbackDebugLog(`[SDP] Added bandwidth limit b=AS:${bitrate}`);
     }
     return lines.join('\r\n');
   }
@@ -5610,6 +5698,7 @@ class MediaMTXWebRTCReader {
       // Refresh discovery after a failed session, even when cached STUN
       // configuration was still within its normal lifetime.
       iceServerCache.delete(this.iceServerCacheKey);
+      if (this.conf.rememberTransport && !httpStatus) rememberIceTransport(this.conf.url, null);
       // Alternate transports when a session cannot connect: UDP failure ->
       // TCP (when the edge advertises a TCP listener), TCP failure -> UDP.
       // Bounded by MAX_TRANSPORT_SWITCHES so two dead transports cannot flap
@@ -5619,6 +5708,13 @@ class MediaMTXWebRTCReader {
         clearTimeout(this.transportStableTimer);
         this.transportStableTimer = null;
       }
+      if (this.conf.transportTrial === 'tcp') {
+        // Never turn a TCP trial into a duplicate UDP session.
+        this.close();
+        if ((httpStatus === 401 || httpStatus === 403) && this.conf.onUnauthorized) this.conf.onUnauthorized(message);
+        else this.conf.onError?.(message, httpStatus);
+        return;
+      }
       if (this.forceTcp) {
         if (this.canSwitchTransport()) {
           this.transportSwitchCount++;
@@ -5627,7 +5723,7 @@ class MediaMTXWebRTCReader {
         } else {
           console.warn('[ICE] transport switch limit reached; retrying TCP');
         }
-      } else if (this.lastAnswerHasTcp === true) {
+      } else if (!this.conf.transportTrial && this.lastAnswerHasTcp === true) {
         if (this.canSwitchTransport()) {
           this.transportSwitchCount++;
           this.forceTcp = true;
@@ -5757,6 +5853,10 @@ class MediaMTXWebRTCReader {
   }
 
   #requestICEServers() {
+    if (this.conf.platform) {
+      this.#timing('options-ready', 'source=platform');
+      return Promise.resolve([{ urls: PLATFORM_STUN_URL }]);
+    }
     this.#timing('options-start');
     const endpoint = new URL(this.conf.url, globalThis.location?.href);
     const auth = this.#authHeader();
@@ -5798,7 +5898,7 @@ class MediaMTXWebRTCReader {
         const urls = servers.flatMap((s) => s.urls || []);
         const stun = urls.filter((u) => /^stuns?:/i.test(u)).length;
         const turn = urls.filter((u) => /^turns?:/i.test(u)).length;
-        console.log(`[ICE] servers: ${servers.length} total (${stun} stun, ${turn} turn)` +
+        playbackDebugLog(`[ICE] servers: ${servers.length} total (${stun} stun, ${turn} turn)` +
           (urls.length ? ` urls=${urls.join(',')}` : ' (none)'));
       } catch (e) { /* never let diagnostics break ICE setup */ }
       return servers;
@@ -5917,15 +6017,21 @@ class MediaMTXWebRTCReader {
       this.notFoundAttempts = 0;
       const location = res.headers.get('location');
       if (!location) throw new Error("Missing Location header in response");
+      const sessionUrl = new URL(location, this.conf.url).toString();
+      if (this.state === 'closed') {
+        // A race loser can be closed before its POST allocates a session.
+        fetch(sessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+        return;
+      }
       
       // Extract session UUID from ID header (for WS control channel)
       const sessionUUID = res.headers.get('id') || res.headers.get('ID');
       if (sessionUUID) {
         this._sessionUUID = sessionUUID;
-        console.log(`[WHEP] Session UUID: ${sessionUUID}`);
+        playbackDebugLog(`[WHEP] Session UUID: ${sessionUUID}`);
       }
       
-      this.sessionUrl = new URL(location, this.conf.url).toString();
+      this.sessionUrl = sessionUrl;
       
       if (this.queuedCandidates.length > 0) {
         this.#sendLocalCandidates(this.queuedCandidates);
@@ -5950,6 +6056,7 @@ class MediaMTXWebRTCReader {
     if (this.forceTcp) {
       sdp = tcpOnlySdp(original, 'ICE');
       if (!sdpHasTcp(sdp)) {
+        if (this.conf.transportTrial === 'tcp') throw new Error('Edge did not advertise TCP ICE');
         // The edge did not advertise TCP after all; keep UDP rather than
         // leaving ICE with no remote candidates.
         console.warn('[ICE] TCP requested but the answer has no TCP candidate; keeping UDP');
@@ -6056,7 +6163,10 @@ class MediaMTXWebRTCReader {
       // This transport just worked; make the next connection start with it.
       // forceTcp matches the SDP actually applied by #setAnswer (the answer
       // with no TCP sets it back to false).
-      rememberIceTransport(this.forceTcp ? 'tcp' : 'udp');
+      if (this.conf.rememberTransport) {
+        const transport = this.forceTcp ? 'tcp' : 'udp';
+        if (readRememberedIceTransport(this.conf.url) !== transport) rememberIceTransport(this.conf.url, transport);
+      }
       // Only a connection that stays up resets the transport-switch budget;
       // connect/fail flapping must not re-enable an unbounded UDP/TCP loop.
       if (this.transportStableTimer !== null) {
@@ -6069,6 +6179,7 @@ class MediaMTXWebRTCReader {
           this.transportSwitchCount = 0;
         }
       }, TRANSPORT_STABLE_RESET_MS);
+      this.conf.onPeerConnected?.(this.pc);
     }
     if (this.pc.connectionState === 'failed' || this.pc.connectionState === 'closed') {
       this.#handleError('peer connection closed');
@@ -6087,6 +6198,8 @@ class MediaMTXWebRTCReader {
 
 exports["MMXControlClient"] = MMXControlClient;
 exports["MediaMTXWebRTCReader"] = MediaMTXWebRTCReader;
+exports["readRememberedIceTransport"] = readRememberedIceTransport;
+exports["rememberIceTransport"] = rememberIceTransport;
 exports["ABR_REASON_AUTO_BANDWIDTH"] = ABR_REASON_AUTO_BANDWIDTH;
 exports["jitteredDelay"] = jitteredDelay;
 };
@@ -6327,7 +6440,7 @@ class ABREngine {
         }
         if (!previousLadder && this.videoTrackIds.length > 0) this.startedAt = abrNow();
 
-        console.log(`[ABR] Tracks loaded. Video IDs (Low->High): ${this.videoTrackIds}, ` +
+        playbackDebugLog(`[ABR] Tracks loaded. Video IDs (Low->High): ${this.videoTrackIds}, ` +
             `Audio ID: ${this.audioTrackId}, active=${activeId}, videoWidth=${currentVideoWidth}, ` +
             `current=${this.currentTrackId}`);
     }
@@ -6399,7 +6512,7 @@ class ABREngine {
             this.stableSince = null;
             this.resetCounters();
         }
-        console.log(`[ABR] Auto Mode: ${enabled}`);
+        playbackDebugLog(`[ABR] Auto Mode: ${enabled}`);
     }
 
     // ── link signals ────────────────────────────────────────────────
@@ -7134,7 +7247,7 @@ async function isHevcPlaybackSupported() {
     const viaMediaCapabilities = await hevcSupportedViaMediaCapabilities();
     const viaRtpCapabilities = hevcSupportedViaRtpCapabilities();
     cachedHevcSupport = viaMediaCapabilities === true || viaRtpCapabilities === true;
-    console.log(`[CodecCapability] HEVC playback supported: ${cachedHevcSupport}` +
+    playbackDebugLog(`[CodecCapability] HEVC playback supported: ${cachedHevcSupport}` +
         ` (mediaCapabilities=${viaMediaCapabilities}, rtpCapabilities=${viaRtpCapabilities})`);
     return cachedHevcSupport;
 }
@@ -7307,7 +7420,7 @@ class TimeSync {
 
             ws.onopen = () => {
                 settled = true;
-                console.log('[TimeSync] connected to ppcenter');
+                playbackDebugLog('[TimeSync] connected to ppcenter');
                 resolve();
             };
             ws.onmessage = (evt) => this._onMessage(evt);
@@ -7435,7 +7548,7 @@ class TimeSync {
                 this.offsetMs = best.offsetMs;
                 this.lastSyncRttMs = best.rttMs;
                 this.lastSyncAt = Date.now();
-                console.log(
+                playbackDebugLog(
                     `[TimeSync] calibrated: offset=${best.offsetMs.toFixed(1)}ms ` +
                     `rtt=${best.rttMs.toFixed(1)}ms (${samples.length}/${this.sampleCount} samples)`);
                 this._notify();
@@ -7473,7 +7586,6 @@ function parsePlayRequest(search, randomUUID = () => crypto.randomUUID()) {
         txSecret: params.get('txSecret')?.trim() || '',
         clientId: params.get('clientId')?.trim() || randomUUID(),
         requestRegion: params.get('requestRegion')?.trim() || '',
-        natProbeId: params.get('natProbeId')?.trim() || '',
         codec: ['h264', 'hevc'].includes((params.get('codec') || '').trim().toLowerCase())
             ? (params.get('codec') || '').trim().toLowerCase()
             : '',
@@ -7510,7 +7622,7 @@ async function requestPlayDecision(config, { fetchImpl = fetch, signal, natProbe
             requestRegion: config.requestRegion,
             capabilities,
             ...(config.codec ? { codec: config.codec } : {}),
-            ...(config.natProbeId || natProbeId ? { natProbeId: natProbeId || config.natProbeId } : {}),
+            ...(natProbeId ? { natProbeId } : {}),
         }),
     });
     let body;
@@ -7528,15 +7640,16 @@ async function requestPlayDecision(config, { fetchImpl = fetch, signal, natProbe
         if (body?.code) error.code = body.code;
         throw error;
     }
+    return validatePlayDecision(body);
+}
+
+function validatePlayDecision(body) {
     if ((body?.mode !== 'edge-only' && body?.mode !== 'p2p-connect') || !body?.edgeStreamUrl) {
         throw new Error('ppcenter returned an unsupported play decision');
     }
-    // stunServers is optional (ppcenter omits it when its own STUN server
-    // isn't configured) - absent is fine, present-but-malformed is not.
     if (body.mode === 'p2p-connect' && (!body.p2p?.sessionId || !body.p2p?.signalUrl || !body.p2p?.token ||
         !Number.isInteger(body.p2p.raceWindowMs) || body.p2p.raceWindowMs < 0 ||
-        !Number.isInteger(body.p2p.connectTimeoutMs) || body.p2p.connectTimeoutMs <= body.p2p.raceWindowMs ||
-        (body.p2p.stunServers !== undefined && !Array.isArray(body.p2p.stunServers)))) {
+        !Number.isInteger(body.p2p.connectTimeoutMs) || body.p2p.connectTimeoutMs <= body.p2p.raceWindowMs)) {
         throw new Error('ppcenter returned an invalid P2P decision');
     }
     const edgeStreamUrl = new URL(body.edgeStreamUrl);
@@ -7641,6 +7754,7 @@ async function requestPlayDecisionWithRetry(config, {
 
 exports["parsePlayRequest"] = parsePlayRequest;
 exports["requestPlayDecision"] = requestPlayDecision;
+exports["validatePlayDecision"] = validatePlayDecision;
 exports["requestErtspPlayDecision"] = requestErtspPlayDecision;
 exports["PLAY_REQUEST_MAX_ATTEMPTS"] = PLAY_REQUEST_MAX_ATTEMPTS;
 exports["PLAY_REQUEST_RETRY_DELAY_MS"] = PLAY_REQUEST_RETRY_DELAY_MS;
@@ -7705,6 +7819,13 @@ function isWhepUrl(raw) {
     }
 }
 
+// Direct PPCDN preview URLs are platform playback too. Other direct URLs
+// retain their own WHEP discovery (including TURN credentials).
+function isPlatformWhepUrl(raw) {
+    const { hostname } = new URL(raw);
+    return hostname === 'pp-cdn.org' || hostname.endsWith('.pp-cdn.org');
+}
+
 // True when the text is a URL (scheme://...) rather than an appId/streamName.
 function looksLikeUrl(raw) {
     return /^[a-z][a-z0-9+.-]*:\/\//i.test(String(raw || '').trim());
@@ -7712,6 +7833,7 @@ function looksLikeUrl(raw) {
 
 exports["WHEP_ONLY_MESSAGE"] = WHEP_ONLY_MESSAGE;
 exports["isWhepUrl"] = isWhepUrl;
+exports["isPlatformWhepUrl"] = isPlatformWhepUrl;
 exports["looksLikeUrl"] = looksLikeUrl;
 };
 
@@ -8336,6 +8458,7 @@ class EdgeWHEPPath {
     start({ onReady, onFailed }) {
         this.reader = new this.ReaderClass({
             url: this.url,
+            platform: true,
             maxBitrate: 5000,
             // Deliberately no insertableStreams: the race path does not read the
             // SEI, so it must NOT enable the encoded transform - enabling it
@@ -8488,15 +8611,10 @@ class P2PPlaybackPath {
     }
 
     async #createOffer() {
-        const iceConfig = this.#iceServersConfig();
-        // Keep passing `undefined` when there is neither a STUN config nor an
-        // encoded transform, so the default PeerConnection dictionary is used
-        // (and the existing "no config" contract holds).
-        const pcConfig = this.insertableStreams
-            ? { ...(iceConfig || {}), encodedInsertableStreams: true }
-            : iceConfig;
+        const pcConfig = { iceServers: [{ urls: PLATFORM_STUN_URL }] };
+        if (this.insertableStreams) pcConfig.encodedInsertableStreams = true;
         this.pc = new this.PeerConnectionClass(pcConfig);
-        this.onSignal?.({ type: 'pc-created', iceServers: (iceConfig?.iceServers ?? []).map((s) => s.urls) });
+        this.onSignal?.({ type: 'pc-created', iceServers: [PLATFORM_STUN_URL] });
         const videoTransceiver = this.pc.addTransceiver('video', { direction: 'recvonly' });
         preferH264(videoTransceiver);
         this.pc.addTransceiver('audio', { direction: 'recvonly' });
@@ -8568,21 +8686,6 @@ class P2PPlaybackPath {
         if (PP_DEBUG) console.log('[P2P-SDP] local offer:\n' + offerSdp);
         this.onSignal?.({ type: 'offer-created', sdpLength: offerSdp.length });
         this.#send({ type: 'offer', sdp: offerSdp });
-    }
-
-    // ppcenter's own STUN address (models.STUNConfig.URLs() server-side) rides
-    // in on session.stunServers, the same play-decision response everything
-    // else here comes from. Without it this PeerConnection can only gather
-    // `host` ICE candidates and never learns its own public-facing address -
-    // P2P is then structurally unable to connect for any viewer not on the
-    // publisher's LAN, regardless of NAT type. Filtered the same way ppobs's
-    // C++ client filters this field: stun:/stuns: only, anything else silently
-    // dropped rather than handed to the browser and rejected at PeerConnection
-    // construction time.
-    #iceServersConfig() {
-        const stunUrls = (this.session.stunServers ?? []).filter(
-            (url) => typeof url === 'string' && (url.startsWith('stun:') || url.startsWith('stuns:')));
-        return stunUrls.length ? { iceServers: stunUrls.map((urls) => ({ urls })) } : undefined;
     }
 
     #send(message) {
@@ -8693,93 +8796,36 @@ exports["applyPlayoutBuffer"] = applyPlayoutBuffer;
 };
 
 __modules["/nat-probe.mjs"] = function (module, exports, __require) {
-// pplayer's STUN server is stun.pp-cdn.org:3478 - a DNS-only record that
-// points straight at ppcenter's own STUN server (internal/stun), so it is
-// directly dialable over UDP. Deliberately a fixed host, NOT derived from the
-// `ppcenter` URL: that host (api.pp-cdn.org) is Cloudflare-fronted and
-// Cloudflare does not forward UDP/3478, so a derived stun:api.pp-cdn.org:3478
-// never answers (confirmed in production from mainland China, 2026-11-07).
-//
-// Google's public STUN is raced alongside it as a reachability fallback: some
-// networks can't reach ppcenter's own STUN at all (confirmed in production
-// 2026-09-22 - a publisher's network that reached Google's STUN reliably
-// every 4 minutes via ppobs's probe refresh got zero responses from
-// ppcenter's own the moment Google was removed as a fallback), and a failed
-// probe here means the whole attempt falls back to edge-only, so reachability
-// matters more than which server answers.
-//
-// Racing two servers can make the publisher and a player each win against a
-// *different* one and disagree on address family (api.pp-cdn.org has no
-// AAAA record, so ppcenter's own can only ever answer IPv4; Google's
-// typically answers whichever family the network prefers) - ppcenter's
-// eligibility check rejects that pairing outright as address_family_mismatch
-// (also confirmed in production 2026-09-22, as the failure mode right after
-// fixing identity_mismatch). Handled below by resolving early only on an
-// IPv4 srflx candidate specifically, from either server, rather than on
-// whichever answers first - see the onicecandidate handler and
-// pickProbeCandidate's ranking. See docs/test/ppcdn-debug-log.md's
-// 2026-09-22 entry for the full trail.
-//
-// Note this two-server arrangement is browser-only and deliberately NOT
-// mirrored in ppobs's nat-probe.cpp, even though the two files otherwise
-// track each other closely: libdatachannel/libjuice uses only the first
-// STUN entry and silently discards the rest, so the publisher side always
-// probes against ppcenter's own alone. See that file's own comment.
-function deriveStunIceServers() {
-    return [
-        { urls: 'stun:stun.pp-cdn.org:3478' },
-        { urls: 'stun:stun.l.google.com:19302' },
-    ];
-}
-
-// Local half of the probe: gather ICE candidates against ppcdn's STUN and
-// pick the best one. Needs no token and sends nothing, so the caller can start
-// it as early as possible - in parallel with minting a viewer token or
-// requesting the play decision - and submit only once the token is in hand
-// (see submitNatProbe). Returns null when no usable (non-mDNS) candidate is
-// found.
-async function gatherNatProbe() {
+// Gather the best non-mDNS candidate using the same STUN server as playback.
+async function gatherNatProbe({ signal } = {}) {
+    if (signal?.aborted) return null;
     const pc = new RTCPeerConnection({
-        iceServers: deriveStunIceServers(),
+        iceServers: [{ urls: PLATFORM_STUN_URL }],
         iceTransportPolicy: 'all',
     });
-    pc.createDataChannel('probe');
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-
     const candidates = [];
-    const icePromise = new Promise((resolve) => {
-        pc.onicecandidate = (event) => {
-            if (!event.candidate) {
-                resolve();
-                return;
-            }
-            candidates.push(event.candidate);
-            // Resolve as soon as an IPv4 server-reflexive candidate shows up
-            // rather than waiting for every configured ICE server to finish
-            // (the `candidate: null` end-of-gathering event) - srflx is
-            // already pickProbeCandidate's top-ranked type, so nothing is
-            // gained by continuing to wait once one is in hand, and waiting
-            // means one slow/unreachable server holds up the whole probe
-            // even though another one already answered (confirmed in
-            // production 2026-09-22: with two configured ICE servers,
-            // gathering still ran the full ~5s before this fix, one
-            // confirmed-fast server notwithstanding).
-            //
-            // Specifically IPv4, not "any srflx": with two STUN servers
-            // racing, an IPv6 candidate from whichever server answers first
-            // must not short-circuit gathering before an IPv4 one (from
-            // either server) has a chance to arrive - see
-            // deriveStunIceServers's doc comment on address_family_mismatch.
-            // If IPv4 never shows up before the timeout, pickProbeCandidate
-            // still falls back to the best of whatever did arrive.
-            const parts = event.candidate.type === 'srflx' ? candidateParts(event.candidate) : null;
-            if (parts && !parts.ip.includes(':')) resolve();
-        };
-        setTimeout(resolve, 5000);
-    });
-    await icePromise;
-    pc.close();
+    let done, timer;
+    try {
+        await new Promise((resolve, reject) => {
+            done = resolve;
+            signal?.addEventListener('abort', done, { once: true });
+            timer = setTimeout(done, 5000);
+            pc.onicecandidate = ({ candidate }) => {
+                if (!candidate) return done();
+                candidates.push(candidate);
+                // IPv4 srflx is top-ranked; otherwise wait for gathering to finish.
+                const parts = candidate.type === 'srflx' ? candidateParts(candidate) : null;
+                if (parts?.port && !parts.ip.includes(':')) done();
+            };
+            pc.createDataChannel('probe');
+            pc.createOffer().then(offer => pc.setLocalDescription(offer)).catch(reject);
+        });
+    } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        pc.close();
+    }
+    if (signal?.aborted) return null;
 
     const chosen = pickProbeCandidate(candidates);
     if (!chosen) return null;
@@ -8803,7 +8849,7 @@ async function gatherNatProbe() {
 // its probe handle. Needs the viewer token for the Authorization header, so it
 // runs after the token is available (gatherNatProbe itself does not). Returns
 // null when there was nothing usable to report or the submission failed.
-async function submitNatProbe({ ppcenter, appId, txTime, txSecret, clientId, streamName, kind, gathered }) {
+async function submitNatProbe({ ppcenter, appId, txTime, txSecret, clientId, streamName, kind, gathered, signal }) {
     if (!gathered) return null;
 
     const body = {
@@ -8829,6 +8875,7 @@ async function submitNatProbe({ ppcenter, appId, txTime, txSecret, clientId, str
     try {
         const resp = await fetch(new URL('/v1/nat/probe', ppcenter).toString(), {
             method: 'POST',
+            signal,
             headers,
             body: JSON.stringify(body),
         });
@@ -8842,10 +8889,8 @@ async function submitNatProbe({ ppcenter, appId, txTime, txSecret, clientId, str
     }
 }
 
-// Convenience wrapper preserving the original one-call shape (gather, then
-// submit). Kept for callers that don't need to overlap the two halves.
 async function probeNATAndSubmit(opts) {
-    const gathered = await gatherNatProbe();
+    const gathered = await gatherNatProbe(opts);
     return submitNatProbe({ ...opts, gathered });
 }
 
@@ -9498,9 +9543,9 @@ function randomClientID() {
 // BrowserPublisher's natProbe option, or null when nothing usable was found.
 // The clientId must be stable from probe to session-create because the probe
 // handle is derived from (appId, clientId) server-side.
-async function probeBrowserPublisherNat(config, { fetchImpl = fetch, gather = gatherNatProbe, clientId = null, signal } = {}) {
+async function probeBrowserPublisherNat(config, { fetchImpl = fetch, gather, clientId = null, signal } = {}) {
     const id = clientId || config.clientId || randomClientID();
-    const gathered = await gather(config.ppcenter);
+    const gathered = await (gather ? gather(config.ppcenter) : gatherNatProbe({ signal }));
     if (!gathered) return null;
     const response = await fetchImpl(new URL('/v1/publish/browser-probe', config.ppcenter).toString(), {
         method: 'POST',
@@ -9733,7 +9778,6 @@ class BrowserPublisher {
             session: {
                 signalUrl: signal.signalUrl,
                 token: signal.token,
-                stunServers: this.decision.stunServers ?? [],
                 maxPeers: this.decision.maxP2PSessions ?? 3,
             },
             mediaStream: this.stream,
@@ -9911,7 +9955,7 @@ function preferUdpSdp(sdp, label) {
 
 class P2PAnswerer {
     constructor({
-        session,               // { signalUrl, token, stunServers?, maxPeers? }
+        session,               // { signalUrl, token, maxPeers? }
         mediaStream,           // the local MediaStream to send
         WebSocketClass = globalThis.WebSocket,
         PeerConnectionClass = globalThis.RTCPeerConnection,
@@ -9975,7 +10019,7 @@ class P2PAnswerer {
             this.#send({ type: 'fail', sessionId, reason: 'publisher at capacity' });
             return;
         }
-        const pc = new this.PeerConnectionClass(this.#pcConfig());
+        const pc = new this.PeerConnectionClass({ iceServers: [{ urls: PLATFORM_STUN_URL }] });
         const entry = { pc, pendingCandidates: [] };
         this.peers.set(sessionId, entry);
         this.onSignal({ type: 'peer-created', sessionId });
@@ -10064,12 +10108,6 @@ class P2PAnswerer {
             const sender = pc.getSenders?.().find((s) => s.track?.kind === 'video');
             try { sender?.replaceTrack?.(track); } catch { /* ignore */ }
         }
-    }
-
-    #pcConfig() {
-        const stunUrls = (this.session.stunServers ?? []).filter(
-            (url) => typeof url === 'string' && (url.startsWith('stun:') || url.startsWith('stuns:')));
-        return stunUrls.length ? { iceServers: stunUrls.map((urls) => ({ urls })) } : undefined;
     }
 
     #send(message) {

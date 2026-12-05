@@ -58,6 +58,10 @@ A direct WHEP URL is also supported:
 ?url=https://edge.example.com/<path>/whep
 ```
 
+Playback routed by ppcenter and direct PPCDN preview URLs (`pp-cdn.org` and its subdomains) use `stun:stun.pp-cdn.org:3478` without WHEP `OPTIONS` discovery. Custom direct WHEP URLs still discover ICE servers and credentials from their endpoint.
+
+Deploy ppcenter before updating pplayer to keep viewer P2P available. The first play request has no NAT probe ID. The player only probes if it wants P2P and ppcenter returns `p2pProbeRequired: true`, then sends the probe ID in a second request. If the flag is missing, the probe yields no ID, or the second request fails, playback uses the initial edge route.
+
 Page controls:
 
 | Control | Purpose |
@@ -86,9 +90,9 @@ Page controls:
 | `autoplay` | `0` disables autoplay |
 | `initialHeight` | Initial target height (for example `360`); also used by client ABR |
 | `bufferMs` | Local playout buffer; default `50` |
-| `tcpFallbackRttMs` | Try TCP at startup when UDP RTT exceeds this value; default `300` |
+| `tcpFallbackRttMs` | RTT threshold to re-measure a cached platform route on the next play, or retry custom WHEP over TCP when capacity is known; default `300` |
 | `natProbe` | `0`/`false` disables the P2P NAT probe |
-| `natProbeGraceMs` | Grace period for the NAT probe |
+| `natProbeGraceMs` | Time allowed to gather and submit a requested NAT probe (default `800`) |
 | `tokenCache` | `0`/`false` disables playback token caching |
 | `catchupTargetMs` | Catch-up target latency; default `850` |
 | `debug` | Enables detailed ICE/P2P/SDP debug logs |
@@ -221,13 +225,13 @@ ABR decisions run entirely in the client using WebRTC receive statistics (loss, 
 
 ### ICE / transport
 
-- UDP is preferred; TCP candidates from the edge are filtered out unless needed.
+- On an uncached platform edge, UDP and TCP ICE are measured in parallel for up to 2.5 seconds. UDP can start immediately; before its first frame, connected TCP may take over if its ICE RTT is at least 100 ms and 30% lower, or if UDP cannot connect. The unused WHEP session is closed.
+- The choice is cached per edge origin for 30 minutes, across streams and codec paths. Failed routes or elevated cached RTT invalidate that preference. Custom WHEP keeps its single-session discovery and fallback.
 - If UDP cannot connect, the client tries the edge's TCP. If TCP cannot connect, it falls back to UDP.
 - To avoid a loop, transport switching is capped at **2 switches**. A connection that stays up for 15 seconds resets the budget.
 - The last successful transport is remembered and preferred for the next connection. It is stored in
   `localStorage["pplayer.iceTransport.v1"]` with a **30-minute** TTL.
 - If media RTT exceeds 2 seconds (two consecutive 1Hz samples), the current WHEP session is renegotiated over TCP.
-- At startup, a high UDP RTT with enough receive capacity may also trigger a TCP attempt.
 
 ### Background, audio, and visibility
 
