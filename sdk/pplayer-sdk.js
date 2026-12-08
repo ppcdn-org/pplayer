@@ -5,7 +5,7 @@ const __cache = Object.create(null);
 // Use the DNS-only STUN host, not the Cloudflare-fronted ppcenter API host.
 const PLATFORM_STUN_URL = 'stun:stun.pp-cdn.org:3478';
 
-const playbackDebug = new URLSearchParams(globalThis.location?.search).has('debug');
+const playbackDebug = new URLSearchParams(globalThis.location?.search).get('debug') === 'verbose';
 function playbackDebugLog(...args) {
   if (playbackDebug) console.log(...args);
 }
@@ -426,10 +426,6 @@ const streamInputEl = document.getElementById('streamInput');
         document.body.appendChild(dot);
     }
 })();
-
-// Verbose diagnostics (per-tick P2P stats, low-level transport state trails)
-// are opt-in with ?debug so a normal viewer's console stays readable.
-const PP_DEBUG = new URLSearchParams(window.location.search).has('debug');
 
 // Defaults for the "opened with no parameters" case - the console homepage's
 // "open demo" button links to the bare page (HomePage.tsx). Overridable with
@@ -1004,6 +1000,21 @@ let playbackRace = null;
 let edgeTransportRace = null;
 let playRequestAbortController = null;
 let lastStats = { videoBytes: 0, audioBytes: 0, timestamp: 0 };
+const nominalFpsByPeer = new WeakMap();
+const configuredNominalFps = validNominalFps(new URLSearchParams(window.location.search).get('nominalFps'));
+
+function validNominalFps(value) {
+    const fps = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
+    return fps > 0 && fps <= 240 ? fps : null;
+}
+
+function nominalVideoRate(pc, trackId) {
+    const metadataFps = validNominalFps(abrEngine.trackRegistry[trackId]?.nominal_fps);
+    if (metadataFps !== null) return { fps: metadataFps, origin: 'track_metadata' };
+    const parsed = nominalFpsByPeer.get(pc);
+    if (parsed?.trackId === trackId && parsed.fps !== null) return { fps: parsed.fps, origin: 'h264_sps' };
+    return { fps: configuredNominalFps, origin: configuredNominalFps === null ? 'unknown' : 'configured' };
+}
 // framesPerSecond is a browser snapshot and can swing sharply at a stats
 // boundary. Average the decoded-frame counter over real elapsed time instead.
 function createDecodedFpsAverager() {
@@ -1016,6 +1027,7 @@ function createDecodedFpsAverager() {
             seconds = 0;
             frames = 0;
         },
+        get sampleSeconds() { return seconds; },
         add(fps, sampleSeconds) {
             if (!Number.isFinite(fps) || fps < 0 ||
                 !Number.isFinite(sampleSeconds) || sampleSeconds <= 0) {
@@ -2634,6 +2646,11 @@ function negotiateAndConnect(generation, url, codecType, platform) {
                 }, activePlaybackCodec, (frame) => {
                     if (generation !== readerGeneration || evt.receiver !== seiReaderReceiver) return;
                     recordStartupVideoFrame(frame, prefix, trace);
+                }, (fps) => {
+                    const pc = leg.pc;
+                    if (generation === readerGeneration && evt.receiver === seiReaderReceiver && pc) {
+                        nominalFpsByPeer.set(pc, { fps, trackId: abrEngine.currentTrackId });
+                    }
                 })) {
                     seiReaderReceiver = evt.receiver;
                     playbackDebugLog('[SEI] abs-timestamp reader attached');
@@ -3347,7 +3364,7 @@ function logP2PSignal(m, expectedSessionId) {
     const tag = '[P2P]';
     switch (m.type) {
         // The handshake's landmarks stay at normal verbosity; the per-step
-        // transport state trail and intermediate negotiation steps need ?debug.
+        // transport state trail and intermediate negotiation steps need ?debug=verbose.
         case 'ws-connecting': console.log(`${tag} signaling: connecting to ${m.url}`); break;
         case 'ws-open': console.log(`${tag} signaling: WebSocket open`); break;
         case 'ready': console.log(`${tag} signaling: publisher ready; creating offer`); break;
@@ -3355,19 +3372,19 @@ function logP2PSignal(m, expectedSessionId) {
         case 'track': console.log(`${tag} media track received: ${m.kind}`); break;
         case 'error': console.log(`${tag} signaling error: ${m.reason || 'rejected'}`); break;
         case 'pc-created':
-            if (PP_DEBUG) console.log(`${tag} RTCPeerConnection created; iceServers=${JSON.stringify(m.iceServers || [])}`);
+            if (playbackDebug) console.log(`${tag} RTCPeerConnection created; iceServers=${JSON.stringify(m.iceServers || [])}`);
             break;
         case 'offer-created':
-            if (PP_DEBUG) console.log(`${tag} local offer created (sdp ${m.sdpLength}B); sent to publisher`);
+            if (playbackDebug) console.log(`${tag} local offer created (sdp ${m.sdpLength}B); sent to publisher`);
             break;
         case 'remote-description-set':
-            if (PP_DEBUG) console.log(`${tag} remote description (answer) applied`);
+            if (playbackDebug) console.log(`${tag} remote description (answer) applied`);
             break;
         case 'iceconnectionstate':
         case 'connectionstate':
         case 'signalingstate':
         case 'icegatheringstate':
-            if (PP_DEBUG) console.log(`${tag} ${m.type}=${m.value}`);
+            if (playbackDebug) console.log(`${tag} ${m.type}=${m.value}`);
             break;
         default: break; // local-candidate / ice are per-candidate, too chatty
     }
@@ -3415,7 +3432,11 @@ function startP2PPlayback(decision, generation, playConfig) {
             if (p2pSeiReaderAttached) return;
             p2pSeiReaderAttached = attachSeiTimestampReader(receiver, (ts) => {
                 reportP2PDelay(ts, 'sei');
-            }, 'h264');
+            }, 'h264', undefined, (fps) => {
+                if (activePlaybackPath === path && path.pc) {
+                    nominalFpsByPeer.set(path.pc, { fps, trackId: abrEngine.currentTrackId });
+                }
+            });
             if (p2pSeiReaderAttached) console.log('[SEI] abs-timestamp reader attached (P2P)');
         } : undefined,
     });
@@ -4125,7 +4146,13 @@ async function updateStats() {
         let videoKbps = 0;
         let audioKbps = 0;
         let fps = 0;
-        let sourceFps = null;
+        const trackId = abrEngine.currentTrackId;
+        const nominal = nominalVideoRate(pc, trackId);
+        const sourceFps = nominal.fps;
+        let arrivalFps = null;
+        let decodedFrames = null;
+        let receivedFrames = null;
+        let videoSampleSeconds = null;
         let currentPacketLoss = 0;
 
         let videoLoss = 0;
@@ -4141,26 +4168,35 @@ async function updateStats() {
             videoStats.bytesReceived >= lastStats.videoBytes &&
             (videoStats.packetsReceived || 0) >= lastStats.videoPacketsReceived;
 
+        let frameSampleStatus = !videoStats ? 'no_report' : !sameVideoReport ? 'new_report' :
+            !sameVisibilityInterval ? 'visibility_boundary' :
+            lastStats.videoTrackId !== trackId ? 'layer_changed' : 'invalid_interval';
         if (videoStats) {
             videoKbps = ((videoStats.bytesReceived - lastStats.videoBytes) * 8 / deltaTime / 1000);
             fps = videoStats.framesPerSecond || 0;
-            // Frames actually arriving from the source, per second. Used only
-            // to tell a genuine decode shortfall (source >= 20fps but we decode
-            // less) apart from a low-framerate source decoding at its own rate.
-            if (sameVideoReport && Number.isFinite(videoStats.framesReceived) &&
-                Number.isFinite(lastStats.videoFramesReceived)) {
-                const deltaFrames = videoStats.framesReceived - lastStats.videoFramesReceived;
-                if (deltaFrames >= 0) sourceFps = deltaFrames / deltaTime;
-            }
-            if (hasVideoSample) {
-                if (Number.isFinite(videoStats.framesDecoded) &&
-                    Number.isFinite(lastStats.videoFramesDecoded) &&
-                    videoStats.framesDecoded >= lastStats.videoFramesDecoded) {
-                    abrFps = (videoStats.framesDecoded - lastStats.videoFramesDecoded) / deltaTime;
-                } else if (Number.isFinite(videoStats.framesPerSecond) && videoStats.framesPerSecond > 0) {
-                    abrFps = videoStats.framesPerSecond;
+            // Frame counters and elapsed time must come from the same RTP reports.
+            // A browser FPS snapshot has no matching frame count for this interval.
+            const reportSeconds = (videoStats.timestamp - lastStats.videoTimestamp) / 1000;
+            if (frameSampleStatus === 'invalid_interval' && hasVideoSample &&
+                reportSeconds > 0 && reportSeconds <= 3) {
+                videoSampleSeconds = reportSeconds;
+                const received = videoStats.framesReceived - lastStats.videoFramesReceived;
+                const decoded = videoStats.framesDecoded - lastStats.videoFramesDecoded;
+                if (Number.isFinite(received) && received >= 0) {
+                    receivedFrames = received;
+                    arrivalFps = received / reportSeconds;
+                }
+                if (Number.isFinite(decoded) && decoded >= 0) {
+                    decodedFrames = decoded;
+                    abrFps = decoded / reportSeconds;
+                    frameSampleStatus = 'ok';
+                } else {
+                    frameSampleStatus = 'decode_counter_unavailable';
+                    if (fps > 0) abrFps = fps;
                 }
             }
+            lastStats.videoTimestamp = videoStats.timestamp;
+            lastStats.videoTrackId = trackId;
             lastStats.videoReportId = videoStats.id;
             lastStats.videoPC = pc;
             lastStats.videoFramesReceived = videoStats.framesReceived;
@@ -4208,8 +4244,8 @@ async function updateStats() {
         // TEMPORARY (2026-09-30): P2P decode diagnosis - remove once the P2P
         // "connects but no frame" regression is understood. 1Hz (updateStats'
         // cadence), only while the P2P leg is the active path, and only with
-        // ?debug since it otherwise spams one line per second.
-        if (PP_DEBUG && activePlaybackPathName === 'p2p' && videoStats) {
+        // ?debug=verbose since it otherwise spams one line per second.
+        if (playbackDebug && activePlaybackPathName === 'p2p' && videoStats) {
             console.log(`[P2P-Stats] recv=${videoStats.packetsReceived || 0} bytes=${videoStats.bytesReceived || 0} framesReceived=${videoStats.framesReceived || 0} framesDecoded=${videoStats.framesDecoded || 0} fps=${videoStats.framesPerSecond || 0} lost=${videoStats.packetsLost || 0} nack=${videoStats.nackCount || 0}`);
         }
 
@@ -4256,9 +4292,8 @@ async function updateStats() {
         // Use the same decoded-frame average in Stats and ABR. The per-tick
         // decoded count remains separate for fast stall and downgrade checks.
         let averageDecodedFps = null;
-        if (hasVideoSample && sameVisibilityInterval &&
-            !document.hidden && !videoPaused && !video.paused) {
-            averageDecodedFps = decodedFpsAverager.add(abrFps, deltaTime);
+        if (decodedFrames !== null && !document.hidden && !videoPaused && !video.paused) {
+            averageDecodedFps = decodedFpsAverager.add(abrFps, videoSampleSeconds);
         } else {
             decodedFpsAverager.reset();
         }
@@ -4372,7 +4407,8 @@ async function updateStats() {
             fps: abrFps,
             statsFps: averageDecodedFps,
             sourceFps,
-            sampleSeconds: deltaTime,
+            arrivalFps,
+            sampleSeconds: videoSampleSeconds,
             lossPct: videoLossPct,
             audioLossPct,
             hasVideoSample,
@@ -4411,6 +4447,24 @@ async function updateStats() {
                 }
             }
         }
+        if (playbackDebug) {
+            const f = (value) => Number.isFinite(value) ? value.toFixed(2) : '-';
+            console.log(
+                '[PP-ABR] ' +
+                'phase=' + abrPhase + ' auto=' + abrEngine.isAutoMode +
+                ' track=' + trackId + ' pending=' + abrEngine.pendingTrackId +
+                ' decision=' + abrEngine.lastDecision + ' reason=' + (abrEngine.lastReason || '-') +
+                ' sample=' + frameSampleStatus + ' interval=' + f(videoSampleSeconds) + 's' +
+                ' decodedFrames=' + (decodedFrames ?? '-') + ' receivedFrames=' + (receivedFrames ?? '-') +
+                ' decoded=' + f(abrFps) + ' avg=' + f(averageDecodedFps) +
+                ' avgWindow=' + f(decodedFpsAverager.sampleSeconds) + 's browser=' + f(videoStats?.framesPerSecond) +
+                ' nominal=' + f(sourceFps) + '(' + nominal.origin + ') receive=' + f(arrivalFps) +
+                ' upgradeMin=' + f(abrEngine.upgradeMinFps) +
+                ' next=' + (abrEngine.videoTrackIds[abrEngine.ladderIndex(trackId) + 1] ?? '-') +
+                ' good=' + abrEngine.goodMediaStreak + ' bad=' + abrEngine.badMediaStreak +
+                ' rtt=' + f(rttMs) + 'ms loss=' + f(videoLossPct) + '% incoming=' + f(incomingKbps) + 'kbps'
+            );
+        }
         // --- Render UI ---
         let html = '';
 
@@ -4436,7 +4490,9 @@ async function updateStats() {
                 'Codec': vCodec, // [display]
                 'Resolution': `${displayW}x${displayH}`,
                 'Recv Bitrate': `${videoKbps.toFixed(0)} kbps`,
-                'FPS (5s avg)': averageDecodedFps === null ? '--' : averageDecodedFps.toFixed(1)
+                'Nominal FPS': sourceFps?.toFixed(2) ?? '--',
+                'Receive FPS': arrivalFps?.toFixed(1) ?? '--',
+                'Decoded FPS (5s avg)': averageDecodedFps?.toFixed(1) ?? '--'
             });
         }
 
@@ -6240,11 +6296,12 @@ const ABR_CFG = {
     GOOD_MEDIA_CONFIRMATIONS: 5,
     // The browser's framesPerSecond is the decoded FPS shown in Stats.
     // Compare it with a short average of the source's received-frame rate.
-    UPGRADE_FPS_TOLERANCE: 2,
+    UPGRADE_FPS_TOLERANCE: 4,
+    UPGRADE_TRIAL_FPS_TOLERANCE: 2,
     SOURCE_FPS_WINDOW_SECONDS: 5,
     UPGRADE_SOFT_MISS_TOLERANCE: 1,
     UPGRADE_WITH_ESTIMATE_MS: 10000,
-    UPGRADE_STABLE_MS: 25000,
+    UPGRADE_STABLE_MS: 15000,
     UPGRADE_TRIAL_MIN_MS: 10000,
     UPGRADE_TRIAL_MAX_MS: 15000,
 
@@ -6710,6 +6767,7 @@ class ABREngine {
 
         this.lastDecision = 'hold';
         this.lastReason = '';
+        this.upgradeMinFps = null;
         if (!this.isAutoMode) {
             this.upgradeTrial = null;
             this.stableSince = null;
@@ -6768,26 +6826,27 @@ class ABREngine {
             const rttStable = this.rttStable(s.rttMs);
             const congested = this.rttCongested(s.rttMs);
             this.observeRTT(s.rttMs);
-            const hasSourceFps = Number.isFinite(s.sourceFps) && s.sourceFps > 0;
+            const hasNominalFps = Number.isFinite(s.sourceFps) && s.sourceFps > 0;
+            const arrivals = s.arrivalFps ?? null;
+            const hasArrivals = Number.isFinite(arrivals) && arrivals > 0;
             const sampleSeconds = Number.isFinite(s.sampleSeconds) && s.sampleSeconds > 0
                 ? s.sampleSeconds : 1;
-            if (hasSourceFps) {
-                this.observeSourceFps(s.sourceFps, sampleSeconds);
+            if (!hasNominalFps && hasArrivals) {
+                this.observeSourceFps(arrivals, sampleSeconds);
             } else {
                 this.resetSourceFpsWindow();
             }
-            const fpsLow = Number.isFinite(s.sourceFps) && s.sourceFps >= ABR_CFG.SOURCE_FPS_MIN &&
-                Number.isFinite(s.fps) && s.fps < s.sourceFps * ABR_CFG.FPS_LOW_RATIO;
+            const decodeReference = arrivals ?? s.sourceFps;
+            const fpsLow = Number.isFinite(decodeReference) && decodeReference >= ABR_CFG.SOURCE_FPS_MIN &&
+                Number.isFinite(s.fps) && s.fps < decodeReference * ABR_CFG.FPS_LOW_RATIO;
             // TCP can queue media without reporting RTP loss. Slower frame
             // arrivals count alongside an RTT spike on the same ICE pair.
             const arrivalsLow = this.arrivalFps >= ABR_CFG.SOURCE_FPS_MIN &&
-                Number.isFinite(s.sourceFps) && s.sourceFps < this.arrivalFps * ABR_CFG.FPS_LOW_RATIO;
+                Number.isFinite(arrivals) && arrivals < this.arrivalFps * ABR_CFG.FPS_LOW_RATIO;
             const networkBad = s.lossPct >= ABR_CFG.LOSS_SEVERE_PCT ||
                 (congested && (s.lossPct >= ABR_CFG.LOSS_DOWNGRADE_PCT || arrivalsLow));
-            // No decoded frame while the video stream is still arriving is
-            // not "low FPS": sourceFps is 0 too, so fpsLow cannot see it. It
-            // is a hard decode stall - exactly when audio-only should be
-            // reached instead of letting StallWatchdog restart the session.
+            // Detect a hard decode stall even without FPS metadata or a
+            // valid arrival rate, so ABR can recover before the watchdog.
             const stalled = s.fps === 0 && s.hasVideoSample &&
                 (Number(s.videoKbps) || 0) >= ABR_CFG.STALL_VIDEO_KBPS_MIN;
             const mediaBad = fpsLow || networkBad || stalled ||
@@ -6796,8 +6855,16 @@ class ABREngine {
             if (fpsLow) downgradeReason = 'fps_low';
             else if (stalled) downgradeReason = 'decode_stall';
 
-            const decodeCaughtUp = hasSourceFps && Number.isFinite(s.statsFps) &&
-                s.statsFps > 0 && s.statsFps >= this.sourceFpsAverage - ABR_CFG.UPGRADE_FPS_TOLERANCE;
+            const upgradeReference = hasNominalFps ? s.sourceFps : this.sourceFpsAverage;
+            // Let the current layer qualify more readily, while requiring the
+            // higher layer to pass the existing, stricter confirmation check.
+            const fpsTolerance = this.upgradeTrial
+                ? ABR_CFG.UPGRADE_TRIAL_FPS_TOLERANCE
+                : Math.min(ABR_CFG.UPGRADE_FPS_TOLERANCE,
+                    Math.max(ABR_CFG.UPGRADE_TRIAL_FPS_TOLERANCE, upgradeReference * 0.2));
+            this.upgradeMinFps = upgradeReference === null ? null : upgradeReference - fpsTolerance;
+            const decodeCaughtUp = this.upgradeMinFps !== null && Number.isFinite(s.statsFps) &&
+                s.statsFps > 0 && s.statsFps >= this.upgradeMinFps;
             // A single low interval decoded count can be a stats boundary.
             // The browser's Stats FPS decides upgrade health; consecutive
             // low interval counts still trigger the existing downgrade path.
@@ -6809,9 +6876,9 @@ class ABREngine {
                 this.softUpgradeMisses = 0;
                 this.goodMediaStreak++;
                 this.stableSince ??= now;
-                if (s.sourceFps >= ABR_CFG.SOURCE_FPS_MIN) {
-                    const previous = this.arrivalFps || s.sourceFps;
-                    this.arrivalFps = previous * 0.8 + s.sourceFps * 0.2;
+                if (arrivals >= ABR_CFG.SOURCE_FPS_MIN) {
+                    const previous = this.arrivalFps || arrivals;
+                    this.arrivalFps = previous * 0.8 + arrivals * 0.2;
                 }
                 if (s.videoKbps > 0) {
                     const measured = this.measuredKbpsByTrack[this.currentTrackId] || s.videoKbps;
@@ -6826,7 +6893,8 @@ class ABREngine {
                 if (!softMiss || ++this.softUpgradeMisses > ABR_CFG.UPGRADE_SOFT_MISS_TOLERANCE) {
                     this.stableSince = null;
                 }
-                this.lastReason = mediaBad ? downgradeReason : !hasSourceFps ? 'no_source_fps'
+                this.lastReason = mediaBad ? downgradeReason : upgradeReference === null ? 'no_source_fps'
+                    : !Number.isFinite(s.statsFps) ? 'collecting_decoded_fps'
                     : !decodeCaughtUp ? 'decode_below_source' : !rttStable ? 'rtt_unstable' : 'packet_loss';
             }
         } else {
@@ -6856,6 +6924,7 @@ class ABREngine {
                 this.upgradeTrial = null;
                 this.upgradeBackoffMs = ABR_CFG.UPGRADE_BACKOFF_MS;
                 this.lastDecision = 'upgrade_confirmed';
+                console.log('[ABR] Upgrade confirmed: track=' + this.currentTrackId);
             } else {
                 this.lastDecision = 'upgrade_trial';
             }
@@ -6892,7 +6961,10 @@ class ABREngine {
         }
 
         const target = this.videoTrackIds[activeIndex + 1];
-        if (target === undefined) return null;
+        if (target === undefined) {
+            this.lastReason = 'highest_layer';
+            return null;
+        }
         if (this.maxLayerHeight > 0 && this.trackShortSide(target) > this.maxLayerHeight) {
             this.lastReason = 'battery_cap';
             return null;
@@ -7081,7 +7153,91 @@ function findObsAbsTimestamp(data, codec) {
 // ".../hevc/whep") this receiver's track came from and must pass the
 // matching value, since the two codecs' NAL framing differs (see
 // findObsAbsTimestamp above).
-function attachSeiTimestampReader(receiver, onTimestamp, codec, onFrame) {
+function parseH264NominalFps(nal) {
+    const rbsp = unescapeRBSP(nal.subarray(1));
+    let offset = 0;
+    function bits(count) {
+        if (offset + count > rbsp.length * 8) throw new RangeError('Truncated SPS');
+        let value = 0;
+        while (count-- > 0) {
+            value = value * 2 + ((rbsp[offset >> 3] >> (7 - (offset & 7))) & 1);
+            offset++;
+        }
+        return value;
+    }
+    function ue() {
+        let zeroes = 0;
+        while (bits(1) === 0) {
+            if (++zeroes > 31) throw new RangeError('Invalid SPS Golomb code');
+        }
+        return 2 ** zeroes - 1 + bits(zeroes);
+    }
+    function se() {
+        const code = ue();
+        return code % 2 ? (code + 1) / 2 : -code / 2;
+    }
+    const profile = bits(8);
+    bits(16); // constraint flags and level
+    ue(); // SPS ID
+    if ([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135, 144].includes(profile)) {
+        const chroma = ue();
+        if (chroma === 3) bits(1);
+        ue(); // bit_depth_luma_minus8
+        ue(); // bit_depth_chroma_minus8
+        bits(1); // qpprime_y_zero_transform_bypass_flag
+        if (bits(1)) {
+            for (let i = 0; i < (chroma === 3 ? 12 : 8); i++) {
+                if (!bits(1)) continue;
+                let last = 8;
+                let next = 8;
+                for (let j = 0; j < (i < 6 ? 16 : 64); j++) {
+                    if (next !== 0) next = (last + se()) & 255;
+                    if (next !== 0) last = next;
+                }
+            }
+        }
+    }
+    ue(); // log2_max_frame_num_minus4
+    const order = ue();
+    if (order === 0) ue();
+    if (order === 1) {
+        bits(1);
+        se();
+        se();
+        const cycle = ue();
+        if (cycle > 255) throw new RangeError('Invalid SPS picture order cycle');
+        for (let i = 0; i < cycle; i++) se();
+    }
+    ue(); // max_num_ref_frames
+    bits(1);
+    ue(); // width in macroblocks
+    ue(); // height in map units
+    const progressive = bits(1);
+    if (!progressive) bits(1);
+    bits(1);
+    if (bits(1)) { // cropping
+        for (let i = 0; i < 4; i++) ue();
+    }
+    if (!progressive || !bits(1)) return null; // VUI present
+    if (bits(1) && bits(8) === 255) bits(32); // aspect ratio
+    if (bits(1)) bits(1); // overscan
+    if (bits(1)) {
+        bits(4); // video format and full range
+        if (bits(1)) bits(24); // colour description
+    }
+    if (bits(1)) {
+        ue();
+        ue();
+    }
+    if (!bits(1)) return null; // timing info present
+    const tick = bits(32);
+    const scale = bits(32);
+    const fixed = bits(1);
+    const fps = scale / (2 * tick);
+    return fixed && fps > 0 && fps <= 240 ? fps : null;
+}
+
+function attachSeiTimestampReader(receiver, onTimestamp, codec, onFrame, onNominalFps) {
     if (!receiver || typeof receiver.createEncodedStreams !== 'function') return false;
 
     const resolvedCodec = codec === 'hevc' ? 'hevc' : 'h264';
@@ -7100,10 +7256,18 @@ function attachSeiTimestampReader(receiver, onTimestamp, codec, onFrame) {
                 onFrame?.(frame);
             } catch { /* Keep timestamp parsing independent of diagnostics. */ }
             try {
-                const ts = findObsAbsTimestamp(new Uint8Array(frame.data), resolvedCodec);
+                const data = new Uint8Array(frame.data);
+                const ts = findObsAbsTimestamp(data, resolvedCodec);
                 if (ts !== null) onTimestamp(ts);
             } catch (e) {
                 // A parse error must never break playback - just skip this frame.
+            }
+            if (onNominalFps && resolvedCodec === 'h264' && frame.type === 'key') {
+                try {
+                    for (const nal of iterateAnnexBNALs(new Uint8Array(frame.data))) {
+                        if ((nal[0] & 31) === 7) onNominalFps(parseH264NominalFps(nal));
+                    }
+                } catch { /* Invalid SPS must never prevent playback. */ }
             }
             controller.enqueue(frame);
         }
@@ -7154,6 +7318,7 @@ function attachPassthroughTransform(receiver) {
 exports["attachSeiTimestampReader"] = attachSeiTimestampReader;
 exports["attachPassthroughTransform"] = attachPassthroughTransform;
 exports["findObsAbsTimestamp"] = findObsAbsTimestamp;
+exports["parseH264NominalFps"] = parseH264NominalFps;
 };
 
 __modules["/codec-capability.mjs"] = function (module, exports, __require) {
@@ -8425,12 +8590,6 @@ function preferH264(transceiver) {
     try { transceiver.setCodecPreferences(codecs); } catch { /* keep browser defaults */ }
 }
 
-// Verbose diagnostics (raw SDP dumps) are opt-in with ?debug so a normal
-// viewer's console stays readable. Node (tests) has no location, so this
-// evaluates false there.
-const PP_DEBUG = typeof globalThis.location !== 'undefined' &&
-    new URLSearchParams(globalThis.location.search).has('debug');
-
 // Two playback legs for a p2p-connect decision, driven by
 // PlaybackRaceController's edge-primary + verified-P2P-upgrade model:
 //   * EdgeWHEPPath is the default. It reports `onReady` the moment its WHEP
@@ -8560,7 +8719,7 @@ class P2PPlaybackPath {
             // "connects but 0 frames" diagnosis - remove once understood.
             const answer = preferUdpSdp(message.sdp, 'P2P ICE');
             this.allowTcpRemoteCandidates = answer.allowTcp;
-            if (PP_DEBUG) console.log('[P2P-SDP] remote answer:\n' + answer.sdp);
+            if (playbackDebug) console.log('[P2P-SDP] remote answer:\n' + answer.sdp);
             await this.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
             this.onSignal?.({ type: 'remote-description-set' });
             for (const candidate of this.pendingCandidates) {
@@ -8683,7 +8842,7 @@ class P2PPlaybackPath {
         const offerSdp = offer.sdp;
         // TEMPORARY (2026-09-30): dump the P2P offer SDP for the
         // "connects but 0 frames" diagnosis - remove once understood.
-        if (PP_DEBUG) console.log('[P2P-SDP] local offer:\n' + offerSdp);
+        if (playbackDebug) console.log('[P2P-SDP] local offer:\n' + offerSdp);
         this.onSignal?.({ type: 'offer-created', sdpLength: offerSdp.length });
         this.#send({ type: 'offer', sdp: offerSdp });
     }

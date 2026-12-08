@@ -298,5 +298,5 @@ pplayer is a set of static files:
 - **`no healthy edge is available` / 503**: ppcenter has no healthy edge; check edge health.
 - **404**: The selected codec path does not exist; try another `codec` or remove `/h264`/`/hevc`.
 - **Control WS disconnected**: The WHEP session may need to renegotiate; the SDK reconnects automatically and logs `waiting for WHEP to re-negotiate`.
-- **No frames**: Check ICE/UDP/TCP, NAT, HTTPS, CORS, and browser decoding. Open the statistics panel and `?debug` logs.
+- **No frames**: Check ICE/UDP/TCP, NAT, HTTPS, CORS, and browser decoding. Open the statistics panel and `?debug=verbose` logs.
 - **Frequent switches on a weak link**: Reproduce with real link throttling and watch `RTT (media)`, loss, and FPS. Adjust `?bufferMs` or server layer bitrates if needed.

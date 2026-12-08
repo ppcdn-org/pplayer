@@ -122,7 +122,7 @@ test('a device max height caps high layers and blocks upgrades above it', () => 
     assert.equal(cap.reason, 'battery_cap');
     assert.equal(cap.targetTrackId, 2);
     abr.engine.notifyLayerSwitched(2);
-    abr.hold(29);
+    abr.hold(19);
     assert.equal(abr.tick(), null);
     abr.engine.setMaxHeight(0);
     assert.equal(abr.tick().targetTrackId, 1);
@@ -147,7 +147,7 @@ test('sustained decode shortfall can downgrade even when no frame decodes', () =
 
 test('a browser capacity estimate speeds up a trial when it covers video and audio headroom', () => {
     const abr = fixture(2);
-    abr.hold(15, { incomingKbps: 1_000 }); // 1.2 × (800 + 64) = 1036.8 kbps.
+    abr.hold(14, { incomingKbps: 1_000 }); // 1.2 × (800 + 64) = 1036.8 kbps.
     const decision = abr.tick({ incomingKbps: 1_300 });
     assert.equal(decision.reason, 'receiver_capacity');
     assert.equal(decision.targetTrackId, 1);
@@ -157,8 +157,10 @@ test('a browser capacity estimate speeds up a trial when it covers video and aud
 
 test('stable playback without a capacity estimate tries a single rung using only media', () => {
     const abr = fixture(2);
-    abr.hold(29);
-    const decision = abr.tick();
+    const samples = { fps: 26, statsFps: 26 };
+    abr.hold(19, samples);
+    assert.equal(abr.engine.upgradeMinFps, 26);
+    const decision = abr.tick(samples);
     assert.equal(decision.reason, 'stable_playback');
     assert.equal(decision.targetTrackId, 1);
 
@@ -175,25 +177,25 @@ test('stable playback without a capacity estimate tries a single rung using only
 test('stats FPS within two of source FPS counts as healthy for upgrade', () => {
     for (const sourceFps of [30, 15, 9]) {
         const abr = fixture(2);
-        for (let i = 0; i < 29; i++) {
+        for (let i = 0; i < 19; i++) {
             const deficit = i % 2 + 1;
             assert.equal(abr.tick({ sourceFps, fps: sourceFps - deficit }), null);
         }
-        assert.equal(abr.engine.goodMediaStreak, 25); // first four ticks settle the layer
+        assert.equal(abr.engine.goodMediaStreak, 15); // first four ticks settle the layer
         assert.equal(abr.tick({ sourceFps, fps: sourceFps - 2 }).targetTrackId, 1);
     }
 });
 
-test('source FPS average weights the actual stats interval', () => {
+test('nominal FPS sets the upgrade threshold independently of sample duration', () => {
     const abr = fixture(2);
-    abr.hold(20);
+    abr.hold(10);
     abr.hold(1, { sourceFps: 30, fps: 29, sampleSeconds: 2 });
-    assert.equal(abr.engine.goodMediaStreak, 17);
+    assert.equal(abr.engine.goodMediaStreak, 7);
     abr.hold(1, { sourceFps: 30 / 1.1, fps: 28 / 1.1, statsFps: 29, sampleSeconds: 1.1 });
-    assert.equal(abr.engine.goodMediaStreak, 18);
+    assert.equal(abr.engine.goodMediaStreak, 8);
     abr.hold(1, { sourceFps: 30, fps: 28, statsFps: 28, sampleSeconds: 2 });
-    assert.equal(abr.engine.goodMediaStreak, 19);
-    abr.hold(5, { sourceFps: 30, fps: 27 });
+    assert.equal(abr.engine.goodMediaStreak, 9);
+    abr.hold(5, { sourceFps: 30, fps: 25, statsFps: 25 });
     assert.equal(abr.engine.lastReason, 'decode_below_source');
     assert.equal(abr.engine.goodMediaStreak, 0);
     assert.equal(abr.engine.stableSince, null);
@@ -202,21 +204,21 @@ test('source FPS average weights the actual stats interval', () => {
 test('bursty arrivals and delayed decode can still reach the next layer', () => {
     const abr = fixture(2);
     abr.hold(8);
-    const burst = [{ sourceFps: 34, fps: 28, statsFps: 30 },
-        { sourceFps: 28, fps: 32, statsFps: 30 }];
-    for (let i = 0; i < 21; i++) {
+    const burst = [{ arrivalFps: 34, fps: 28, statsFps: 28 },
+        { arrivalFps: 28, fps: 32, statsFps: 28 }];
+    for (let i = 0; i < 11; i++) {
         assert.equal(abr.tick(burst[i % 2]), null);
     }
-    assert.ok(abr.engine.goodMediaStreak >= 25);
+    assert.ok(abr.engine.goodMediaStreak >= 15);
     assert.equal(abr.tick(burst[1]).targetTrackId, 1);
 });
 
-test('sustained three-frame decode shortfall blocks an upgrade', () => {
+test('sustained five-frame decode shortfall blocks an upgrade', () => {
     const abr = fixture(2);
-    abr.hold(40, { sourceFps: 30, fps: 27, incomingKbps: 4_000 });
+    abr.hold(40, { sourceFps: 30, fps: 25, statsFps: 25, incomingKbps: 4_000 });
     assert.equal(abr.engine.lastReason, 'decode_below_source');
     assert.equal(abr.engine.stableSince, null);
-    abr.hold(25);
+    abr.hold(15);
     let decision = null;
     for (let i = 0; i < 10 && !decision; i++) decision = abr.tick();
     assert.equal(decision?.targetTrackId, 1);
@@ -224,7 +226,7 @@ test('sustained three-frame decode shortfall blocks an upgrade', () => {
 
 test('a browser stats FPS of 30 can upgrade despite bursty decoded counters', () => {
     const abr = fixture(2);
-    abr.hold(29, { sourceFps: 30, fps: 27, statsFps: 30 });
+    abr.hold(19, { sourceFps: 30, fps: 27, statsFps: 30 });
     assert.equal(abr.tick({ sourceFps: 30, fps: 27, statsFps: 30 }).targetTrackId, 1);
 });
 
@@ -247,14 +249,14 @@ test('three low interval decoded counts still downgrade', () => {
     assert.equal(abr.tick(low).reason, 'fps_low');
 });
 
-test('missing browser stats FPS prevents an upgrade', () => {
+test('an unavailable decoded FPS average prevents an upgrade', () => {
     const abr = fixture(2);
     abr.hold(40, { statsFps: null });
-    assert.equal(abr.engine.lastReason, 'decode_below_source');
+    assert.equal(abr.engine.lastReason, 'collecting_decoded_fps');
     assert.equal(abr.engine.upgradeTrial, null);
 });
 
-test('missing or invalid source FPS prevents an upgrade', () => {
+test('missing or invalid nominal FPS without arrival samples prevents an upgrade', () => {
     for (const sourceFps of [null, undefined, 0, -1, NaN, Infinity]) {
         const abr = fixture(2);
         abr.hold(40, { sourceFps, incomingKbps: 4_000 });
@@ -263,9 +265,15 @@ test('missing or invalid source FPS prevents an upgrade', () => {
     }
 });
 
+test('measured arrivals can guide an upgrade while nominal FPS is unavailable', () => {
+    const abr = fixture(2);
+    abr.hold(19, { sourceFps: null, arrivalFps: 30 });
+    assert.equal(abr.tick({ sourceFps: null, arrivalFps: 30 }).targetTrackId, 1);
+});
+
 test('an upgrade trial rolls back if decoded FPS stays more than two frames behind', () => {
     const abr = fixture(2);
-    abr.hold(29);
+    abr.hold(19);
     assert.equal(abr.tick().targetTrackId, 1);
     abr.engine.notifyLayerSwitched(1);
     abr.hold(14, { sourceFps: 30, fps: 27 });
@@ -276,7 +284,7 @@ test('an upgrade trial rolls back if decoded FPS stays more than two frames behi
 
 test('an upgrade trial confirms with two undecoded frames per sample', () => {
     const abr = fixture(2);
-    abr.hold(29);
+    abr.hold(19);
     assert.equal(abr.tick().targetTrackId, 1);
     abr.engine.notifyLayerSwitched(1);
     abr.hold(10, { sourceFps: 30, fps: 28 });
@@ -293,34 +301,34 @@ test('720p can try 1080p after brief mild loss at a stable 375 ms RTT', () => {
     ];
     const abr = fixture(2, ladder);
     const edge = { rttMs: 375 };
-    for (const healthySeconds of [15, 6]) {
+    for (const healthySeconds of [14, 4]) {
         abr.hold(healthySeconds, edge);
         assert.equal(abr.tick({ ...edge, lossPct: 0.5 }), null);
         assert.equal(abr.engine.lastReason, 'packet_loss');
     }
-    abr.hold(6, edge);
+    abr.hold(4, edge);
     assert.equal(abr.tick(edge).targetTrackId, 1);
 });
 
 test('consecutive mild loss restarts the upgrade observation window', () => {
     const abr = fixture(2);
-    abr.hold(26);
+    abr.hold(16);
     abr.hold(2, { lossPct: 0.5 });
     assert.equal(abr.engine.stableSince, null);
-    abr.hold(25);
+    abr.hold(15);
     assert.equal(abr.tick().targetTrackId, 1);
 });
 
 test('foreground playback can qualify for an upgrade across repeated background intervals', () => {
     const abr = fixture(2);
     const edge = { rttMs: 370 };
-    abr.hold(14, edge);
+    abr.hold(8, edge);
 
     for (const hiddenSeconds of [10, 19]) {
         abr.engine.setPageHidden(true);
         abr.hold(hiddenSeconds, { ...edge, isVideoActive: false, hasVideoSample: false });
         abr.engine.setPageHidden(false);
-        abr.hold(7, edge);
+        abr.hold(5, edge);
     }
 
     abr.hold(1, edge);
@@ -331,7 +339,7 @@ test('foreground playback can qualify for an upgrade across repeated background 
 
 test('a background interval does not count towards confirming an upgrade trial', () => {
     const abr = fixture(2);
-    abr.hold(29);
+    abr.hold(19);
     assert.equal(abr.tick().targetTrackId, 1);
     abr.engine.notifyLayerSwitched(1);
     abr.hold(5);
@@ -363,7 +371,7 @@ test('a failed upgrade rolls back and starts a hold before another trial', () =>
 
 test('a confirmed trial with missing stats rolls back by the observation deadline', () => {
     const abr = fixture(2);
-    abr.hold(29);
+    abr.hold(19);
     assert.equal(abr.tick().targetTrackId, 1);
     abr.engine.notifyLayerSwitched(1);
     abr.hold(14, { hasVideoSample: false });
@@ -373,7 +381,7 @@ test('a confirmed trial with missing stats rolls back by the observation deadlin
 test('a capped or unconfirmed upgrade waits before retrying', () => {
     for (const capped of [true, false]) {
         const abr = fixture(2);
-        abr.hold(29);
+        abr.hold(19);
         assert.equal(abr.tick().targetTrackId, 1);
         if (capped) abr.engine.notifyLayerSwitched(2);
         abr.hold(30, { incomingKbps: 4_000 });
@@ -393,7 +401,7 @@ test('settling and missing samples do not accumulate low FPS', () => {
 
 test('reconnect discards old trial state and starts a fresh warmup', () => {
     const abr = fixture(2);
-    abr.hold(29);
+    abr.hold(19);
     assert.equal(abr.tick().targetTrackId, 1);
     abr.engine.notifyLayerSwitched(1);
     abr.engine.beginSession();
@@ -405,7 +413,7 @@ test('reconnect discards old trial state and starts a fresh warmup', () => {
 
 test('manual mode suppresses automatic switches and clears an active trial', () => {
     const abr = fixture(2);
-    abr.hold(29);
+    abr.hold(19);
     assert.equal(abr.tick().targetTrackId, 1);
     abr.engine.notifyLayerSwitched(1);
     abr.engine.setAutoMode(false);
@@ -416,8 +424,8 @@ test('manual mode suppresses automatic switches and clears an active trial', () 
 test('an RTT spike with fewer arriving frames can downgrade a lossless transport', () => {
     const abr = fixture();
     abr.advance(5_000);
-    abr.tick();
-    const queued = { rttMs: 250, fps: 12, sourceFps: 12 };
+    abr.tick({ arrivalFps: 30 });
+    const queued = { rttMs: 250, fps: 12, arrivalFps: 12 };
     abr.hold(2, queued);
     assert.equal(abr.tick(queued).reason, 'congestion');
 });

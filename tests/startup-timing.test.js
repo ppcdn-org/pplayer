@@ -18,7 +18,7 @@ test('startup timing isolates overlapping plays and measures from a zero clock',
         ${debugCode}
         ${timingCode}
         ({ startupBegin, startupMark });
-    `, { URLSearchParams, location: { search: '?debug' }, performance: { now: () => now }, console: { log: text => logs.push(text) } });
+    `, { URLSearchParams, location: { search: '?debug=verbose' }, performance: { now: () => now }, console: { log: text => logs.push(text) } });
     const first = timing.startupBegin();
     timing.startupMark('post-start', '', first);
     now = 25;
@@ -36,7 +36,7 @@ test('startup timing isolates overlapping plays and measures from a zero clock',
     assert.equal(logs.length, 5);
 });
 
-function mediaTimingFixture(search = '?debug') {
+function mediaTimingFixture(search = '?debug=verbose') {
     let now = 0;
     let nextTimer = 1;
     const timers = new Map();
@@ -205,16 +205,18 @@ function transportRaceFixture() {
     return { ...fixture, calls, connect, expire: () => timeout?.() };
 }
 
-test('normal startup logs only a short summary while debug keeps step timings', () => {
-    const timing = mediaTimingFixture('');
-    const trace = timing.startupBegin();
-    timing.setTime(300);
-    timing.startupMark('decision', '', trace);
-    timing.startupMark('peer1.attempt1.candidate-host', '', trace);
-    timing.setTime(800);
-    timing.startupMark('first-frame', '', trace);
-    assert.deepEqual(timing.logs, ['[Startup] total 800ms (run=1, decision=+300ms)']);
-    assert.equal(trace.marks.get('peer1.attempt1.candidate-host'), 300);
+test('startup remains concise with no flag or the old debug flag', () => {
+    for (const search of ['', '?debug', '?debug=1']) {
+        const timing = mediaTimingFixture(search);
+        const trace = timing.startupBegin();
+        timing.setTime(300);
+        timing.startupMark('decision', '', trace);
+        timing.startupMark('peer1.attempt1.candidate-host', '', trace);
+        timing.setTime(800);
+        timing.startupMark('first-frame', '', trace);
+        assert.deepEqual(timing.logs, ['[Startup] total 800ms (run=1, decision=+300ms)']);
+        assert.equal(trace.marks.get('peer1.attempt1.candidate-host'), 300);
+    }
 });
 
 test('UDP starts without waiting; TCP can win with a substantially better measured RTT before first frame', async () => {

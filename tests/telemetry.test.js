@@ -8,6 +8,32 @@ function section(start, end) {
     return sdk.slice(sdk.indexOf(start), sdk.indexOf(end, sdk.indexOf(start)));
 }
 
+test('H.264 fixed VUI timing preserves integer and fractional nominal FPS', () => {
+    const parse = runInNewContext(
+        section('function unescapeRBSP(', '// Finds Annex-B') +
+        section('function parseH264NominalFps(', 'function attachSeiTimestampReader(') +
+        '\nparseH264NominalFps'
+    );
+    const sps = (hex) => Buffer.from(hex, 'hex');
+    // High profile SPS emitted by libx264 with force-cfr enabled.
+    assert.equal(parse(sps('6764000aacd94426c044000003000400000300f23c489658')), 30);
+    assert.equal(parse(sps('6764000aacd94426c04400000fa40003a9823c489658')), 30000 / 1001);
+    assert.equal(parse(sps('6764000aacd94426c044000003000400000300f03c489658')), null);
+});
+
+test('decoded FPS is weighted by the duration of adjacent RTP samples', () => {
+    const avg = runInNewContext(
+        section('function createDecodedFpsAverager(', 'const decodedFpsAverager =') +
+        '\ncreateDecodedFpsAverager()'
+    );
+    assert.equal(avg.add(20, 1), null);
+    assert.equal(avg.add(35, 2), 30);
+    assert.equal(avg.add(30, 2), 30);
+    assert.equal(avg.sampleSeconds, 5);
+    avg.reset();
+    assert.equal(avg.sampleSeconds, 0);
+});
+
 function fixture({ sendBeacon } = {}) {
     const requests = [];
     const tokens = [];

@@ -215,7 +215,7 @@ test('P2P viewer and browser publisher exchange SDP and ICE using fixed STUN', a
         ${stunCode}
         ${readSection('function iceCandidateTransport', end, sdk.indexOf(`__modules["${module}"]`))}
         ${name};
-    `, { URLSearchParams }));
+    `, { URLSearchParams, playbackDebug: false }));
     class Socket {
         constructor(url, protocols) { Object.assign(this, { url, protocols, sent: [] }); }
         send(data) { this.sent.push(JSON.parse(data)); }
