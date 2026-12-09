@@ -4490,9 +4490,7 @@ async function updateStats() {
                 'Codec': vCodec, // [display]
                 'Resolution': `${displayW}x${displayH}`,
                 'Recv Bitrate': `${videoKbps.toFixed(0)} kbps`,
-                'Nominal FPS': sourceFps?.toFixed(2) ?? '--',
-                'Receive FPS': arrivalFps?.toFixed(1) ?? '--',
-                'Decoded FPS (5s avg)': averageDecodedFps?.toFixed(1) ?? '--'
+                'FPS (5s avg)': averageDecodedFps?.toFixed(1) ?? '--'
             });
         }
 

@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=20261208-verbose-logging';
+import PPPlayer from './sdk/pplayer-sdk.js?v=20261209-fps-display';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
