@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=20261209-fps-display';
+import PPPlayer from './sdk/pplayer-sdk.js?v=20261209-low-fps-recovery';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -44,7 +44,7 @@ let syncTimer = null;
 function setStatus(text, isError = false) {
     ui.status.textContent = text || '';
     ui.status.style.color = isError ? '#ff8b8b' : '#9aa4b2';
-    if (text && new URLSearchParams(location.search).get('debug') === 'verbose') console.log(`[app] ${text}`);
+    if (text && new URLSearchParams(location.search).getAll('debug').includes('verbose')) console.log(`[app] ${text}`);
 }
 
 function setWsStatus(connected) {
@@ -239,7 +239,7 @@ async function play(options) {
     setWsStatus(false);
     try {
         const { streamName, viewport } = await applyStreamViewport(options);
-        if (new URLSearchParams(location.search).get('debug') === 'verbose') {
+        if (new URLSearchParams(location.search).getAll('debug').includes('verbose')) {
             console.log(`[app] stream=${streamName || '-'} viewport=${viewport.width}x${viewport.height}`);
         }
         await player.play(options);

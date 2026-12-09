@@ -5,7 +5,7 @@ const __cache = Object.create(null);
 // Use the DNS-only STUN host, not the Cloudflare-fronted ppcenter API host.
 const PLATFORM_STUN_URL = 'stun:stun.pp-cdn.org:3478';
 
-const playbackDebug = new URLSearchParams(globalThis.location?.search).get('debug') === 'verbose';
+const playbackDebug = new URLSearchParams(globalThis.location?.search).getAll('debug').includes('verbose');
 function playbackDebugLog(...args) {
   if (playbackDebug) console.log(...args);
 }
@@ -2700,7 +2700,8 @@ function negotiateAndConnect(generation, url, codecType, platform) {
     function activate(reader) {
         activePlaybackPath = reader;
         activePlaybackPathName = 'edge';
-        applyPlayoutBuffer(reader.pc, bufferMs);
+        const bufferApi = applyPlayoutBuffer(reader.pc, bufferMs);
+        playbackDebugLog('[Buffer] configured=' + bufferMs + 'ms appliedVia=' + (bufferApi ?? 'unavailable'));
         const sessionId = reader.sessionId;
         playbackDebugLog(`[Glue] WHEP Connected. SessionID: ${sessionId}`);
         startupMark('whep-connected');
@@ -4083,6 +4084,22 @@ function stopStream() {
     updateActionButtonsState();
 }
 
+function decodeDiagnosticDetails(report, previous, decodedFrames) {
+    const delta = (key) => {
+        const difference = report?.[key] - previous?.[key];
+        return Number.isFinite(difference) && difference >= 0 ? difference : null;
+    };
+    const perFrameMs = (seconds, frames) => seconds !== null && frames > 0
+        ? (seconds * 1000 / frames).toFixed(1) : '-';
+    const emitted = delta('jitterBufferEmittedCount');
+    return ' dropped=' + (delta('framesDropped') ?? '-') +
+        ' jitterOut=' + (emitted ?? '-') +
+        ' jitterDelayMs=' + perFrameMs(delta('jitterBufferDelay'), emitted) +
+        ' decodeMsPerFrame=' + perFrameMs(delta('totalDecodeTime'), decodedFrames) +
+        ' decoder=' + (report?.decoderImplementation || '-') +
+        ' powerEfficient=' + (report?.powerEfficientDecoder ?? '-');
+}
+
 async function updateStats() {
     // In raced mode the winning leg owns the PeerConnection; in direct mode
     // it's the reader. activePlaybackPath covers both once media is flowing.
@@ -4168,6 +4185,8 @@ async function updateStats() {
             videoStats.bytesReceived >= lastStats.videoBytes &&
             (videoStats.packetsReceived || 0) >= lastStats.videoPacketsReceived;
 
+        const previousVideoReport = lastStats.videoDecodeReport;
+        lastStats.videoDecodeReport = videoStats;
         let frameSampleStatus = !videoStats ? 'no_report' : !sameVideoReport ? 'new_report' :
             !sameVisibilityInterval ? 'visibility_boundary' :
             lastStats.videoTrackId !== trackId ? 'layer_changed' : 'invalid_interval';
@@ -4422,6 +4441,7 @@ async function updateStats() {
             activePlaybackPathName !== 'edge' ? 'non_edge_path' :
             !controlClient?.ws || controlClient.ws.readyState !== WebSocket.OPEN
                 ? 'control_disconnected' : 'evaluated';
+        let downgradeReason = '';
         if (abrPhase === 'evaluated') {
             const abrDecision = abrEngine.update(abrSample);
             if (abrDecision && abrDecision.targetTrackId !== undefined &&
@@ -4434,6 +4454,7 @@ async function updateStats() {
                 if (!videoPaused || targetAudio || onAudioOnly) {
                     if (abrDecision.decision === 'downgrade') {
                         abrDowngradeAt = performance.now();
+                        downgradeReason = abrDecision.reason;
                     }
                     switchMediaTrack(abrDecision.targetTrackId, ABR_REASON_AUTO_BANDWIDTH, {
                         decision: abrDecision.decision,
@@ -4447,8 +4468,27 @@ async function updateStats() {
                 }
             }
         }
+        const diagnosticReference = sourceFps ?? arrivalFps;
+        const lowDecodeSample = videoActiveForAbr && !video.paused && decodedFrames !== null &&
+            diagnosticReference >= 10 && abrFps < diagnosticReference * 0.75;
+        lastStats.lowDecodeStreak = lowDecodeSample ? (lastStats.lowDecodeStreak || 0) + 1 : 0;
+        const f = (value) => Number.isFinite(value) ? value.toFixed(2) : '-';
+        if (!lowDecodeSample) lastStats.lowDecodeLogged = false;
+        const severeDecodeSample = lowDecodeSample && abrFps <= diagnosticReference * 0.5;
+        const shouldLogDecode = lowDecodeSample && !lastStats.lowDecodeLogged &&
+            (severeDecodeSample || lastStats.lowDecodeStreak >= 2);
+        if (downgradeReason || shouldLogDecode) {
+            lastStats.lowDecodeLogged = lowDecodeSample;
+            console.log(
+                '[PP-Decode] reason=' + (downgradeReason || (severeDecodeSample ? 'severe_low_fps' : 'sustained_low_fps')) +
+                ' track=' + trackId + ' interval=' + f(videoSampleSeconds) + 's' +
+                ' received=' + (receivedFrames ?? '-') + ' decoded=' + (decodedFrames ?? '-') +
+                ' avgFps=' + f(averageDecodedFps) +
+                ' rtt=' + f(rttMs) + 'ms loss=' + f(videoLossPct) + '%' +
+                decodeDiagnosticDetails(videoStats, videoSampleSeconds === null ? null : previousVideoReport, decodedFrames)
+            );
+        }
         if (playbackDebug) {
-            const f = (value) => Number.isFinite(value) ? value.toFixed(2) : '-';
             console.log(
                 '[PP-ABR] ' +
                 'phase=' + abrPhase + ' auto=' + abrEngine.isAutoMode +
@@ -4462,6 +4502,7 @@ async function updateStats() {
                 ' upgradeMin=' + f(abrEngine.upgradeMinFps) +
                 ' next=' + (abrEngine.videoTrackIds[abrEngine.ladderIndex(trackId) + 1] ?? '-') +
                 ' good=' + abrEngine.goodMediaStreak + ' bad=' + abrEngine.badMediaStreak +
+                ' lowFpsFor=' + f(abrEngine.lowFpsSeconds) + 's' +
                 ' rtt=' + f(rttMs) + 'ms loss=' + f(videoLossPct) + '% incoming=' + f(incomingKbps) + 'kbps'
             );
         }
@@ -6285,6 +6326,10 @@ const ABR_CFG = {
     // while the stat panel still shows the high media RTT.
     RTT_UPGRADE_LATCH_MS: 5000,
     FPS_LOW_RATIO: 0.75,
+    FPS_AVERAGE_LOW_RATIO: 0.80,
+    FPS_DOWNGRADE_SECONDS: 5,
+    FPS_AUDIO_ONLY_RATIO: 0.50,
+    FPS_AUDIO_ONLY_SECONDS: 10,
     SOURCE_FPS_MIN: 10,
     // Receiving video bytes but decoding no frames at all is a hard decode
     // stall (same threshold as StallWatchdog). It must count as bad media, or
@@ -6373,6 +6418,7 @@ class ABREngine {
     resetCounters() {
         this.goodMediaStreak = 0;
         this.badMediaStreak = 0;
+        this.lowFpsSeconds = 0;
         this.softUpgradeMisses = 0;
         this.resetSourceFpsWindow();
     }
@@ -6402,6 +6448,7 @@ class ABREngine {
         if (hidden) {
             this.hiddenSince ??= now;
             this.badMediaStreak = 0;
+            this.lowFpsSeconds = 0;
             this.audioHealthySince = null;
             this.resetSourceFpsWindow();
             return;
@@ -6797,6 +6844,7 @@ class ABREngine {
         if (s.layerSwitchRendering) {
             this.lastDecision = 'switch_rendering';
             this.badMediaStreak = 0;
+            this.lowFpsSeconds = 0;
             return null;
         }
 
@@ -6820,6 +6868,7 @@ class ABREngine {
         }
 
         let downgradeReason = 'congestion';
+        let sustainedLowFps = false;
         if (s.hasVideoSample) {
             const rttStable = this.rttStable(s.rttMs);
             const congested = this.rttCongested(s.rttMs);
@@ -6847,28 +6896,32 @@ class ABREngine {
             // valid arrival rate, so ABR can recover before the watchdog.
             const stalled = s.fps === 0 && s.hasVideoSample &&
                 (Number(s.videoKbps) || 0) >= ABR_CFG.STALL_VIDEO_KBPS_MIN;
-            const mediaBad = fpsLow || networkBad || stalled ||
-                (this.upgradeTrial !== null && s.fps === 0);
-            this.badMediaStreak = mediaBad ? this.badMediaStreak + 1 : 0;
-            if (fpsLow) downgradeReason = 'fps_low';
-            else if (stalled) downgradeReason = 'decode_stall';
+            const fastBad = networkBad || stalled || (this.upgradeTrial !== null && s.fps === 0);
+            this.badMediaStreak = fastBad ? this.badMediaStreak + 1 : 0;
+            if (stalled) downgradeReason = 'decode_stall';
 
             const upgradeReference = hasNominalFps ? s.sourceFps : this.sourceFpsAverage;
+            const lowestLayer = activeIndex === 0;
+            const lowFpsRatio = lowestLayer ? ABR_CFG.FPS_AUDIO_ONLY_RATIO : ABR_CFG.FPS_AVERAGE_LOW_RATIO;
+            const lowFpsDuration = lowestLayer ? ABR_CFG.FPS_AUDIO_ONLY_SECONDS : ABR_CFG.FPS_DOWNGRADE_SECONDS;
+            const averageLow = upgradeReference >= ABR_CFG.SOURCE_FPS_MIN &&
+                Number.isFinite(s.statsFps) && s.statsFps < upgradeReference * lowFpsRatio;
+            this.lowFpsSeconds = averageLow ? this.lowFpsSeconds + sampleSeconds : 0;
+            sustainedLowFps = this.lowFpsSeconds >= lowFpsDuration;
             // Let the current layer qualify more readily, while requiring the
             // higher layer to pass the existing, stricter confirmation check.
+            const recoveringVideo = this.upgradeTrial?.from === this.audioTrackId && this.audioTrackId !== null;
             const fpsTolerance = this.upgradeTrial
                 ? ABR_CFG.UPGRADE_TRIAL_FPS_TOLERANCE
                 : Math.min(ABR_CFG.UPGRADE_FPS_TOLERANCE,
                     Math.max(ABR_CFG.UPGRADE_TRIAL_FPS_TOLERANCE, upgradeReference * 0.2));
-            this.upgradeMinFps = upgradeReference === null ? null : upgradeReference - fpsTolerance;
+            this.upgradeMinFps = upgradeReference === null ? null :
+                (recoveringVideo ? upgradeReference * ABR_CFG.FPS_AUDIO_ONLY_RATIO : upgradeReference - fpsTolerance);
             const decodeCaughtUp = this.upgradeMinFps !== null && Number.isFinite(s.statsFps) &&
                 s.statsFps > 0 && s.statsFps >= this.upgradeMinFps;
-            // A single low interval decoded count can be a stats boundary.
-            // The browser's Stats FPS decides upgrade health; consecutive
-            // low interval counts still trigger the existing downgrade path.
-            const upgradeMediaBad = networkBad || stalled ||
-                (this.upgradeTrial !== null && s.fps === 0);
-            const healthy = decodeCaughtUp && !upgradeMediaBad && rttStable &&
+            // A short decode dip interrupts the healthy streak for upgrades.
+            // Downgrading for low FPS requires a persistently low average.
+            const healthy = decodeCaughtUp && (!fpsLow || recoveringVideo) && !fastBad && rttStable &&
                 s.lossPct <= ABR_CFG.LOSS_UPGRADE_PCT;
             if (healthy) {
                 this.softUpgradeMisses = 0;
@@ -6887,11 +6940,12 @@ class ABREngine {
                 // One mildly lossy or jittery stats interval can happen on an
                 // otherwise healthy stream. Keep the observation window, but
                 // require a fresh healthy streak before trying the next layer.
-                const softMiss = decodeCaughtUp && !mediaBad && s.lossPct < ABR_CFG.LOSS_DOWNGRADE_PCT;
+                const softMiss = decodeCaughtUp && !fastBad && s.lossPct < ABR_CFG.LOSS_DOWNGRADE_PCT;
                 if (!softMiss || ++this.softUpgradeMisses > ABR_CFG.UPGRADE_SOFT_MISS_TOLERANCE) {
                     this.stableSince = null;
                 }
-                this.lastReason = mediaBad ? downgradeReason : upgradeReference === null ? 'no_source_fps'
+                this.lastReason = fastBad ? downgradeReason : (fpsLow || averageLow) ? 'fps_low'
+                    : upgradeReference === null ? 'no_source_fps'
                     : !Number.isFinite(s.statsFps) ? 'collecting_decoded_fps'
                     : !decodeCaughtUp ? 'decode_below_source' : !rttStable ? 'rtt_unstable' : 'packet_loss';
             }
@@ -6901,7 +6955,8 @@ class ABREngine {
             this.lastReason = 'no_video_sample';
         }
 
-        const mediaBad = this.badMediaStreak >= ABR_CFG.BAD_MEDIA_CONFIRMATIONS;
+        const fastDowngrade = this.badMediaStreak >= ABR_CFG.BAD_MEDIA_CONFIRMATIONS;
+        const mediaBad = fastDowngrade || sustainedLowFps;
         if (this.upgradeTrial) {
             // An upgrade trial on a link that is already this slow cannot be
             // confirmed; return to the exact pre-trial layer and back off.
@@ -6931,8 +6986,12 @@ class ABREngine {
         }
         if (mediaBad) {
             if (activeIndex > 0) {
-                this.backOffUpgrade(now);
-                return this.issueSwitch(this.stepDownTarget(activeIndex), downgradeReason, now);
+                // A sustained FPS dip on an established layer starts a fresh
+                // observation on the lower layer. Backoff is for failed
+                // trials and fast downgrades due to stalls or congestion.
+                if (fastDowngrade) this.backOffUpgrade(now);
+                const target = fastDowngrade ? this.stepDownTarget(activeIndex) : this.videoTrackIds[activeIndex - 1];
+                return this.issueSwitch(target, fastDowngrade ? downgradeReason : 'fps_low', now);
             }
             // Even the lowest video layer is unhealthy: park on audio. The
             // existing upgrade backoff was meant for video trials, so clear

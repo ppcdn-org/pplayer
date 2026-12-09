@@ -34,6 +34,19 @@ test('decoded FPS is weighted by the duration of adjacent RTP samples', () => {
     assert.equal(avg.sampleSeconds, 0);
 });
 
+test('decode diagnostics use interval counter deltas and mark unavailable metrics', () => {
+    const describe = runInNewContext(
+        section('function decodeDiagnosticDetails(', 'async function updateStats(') +
+        '\n' + 'decodeDiagnosticDetails'
+    );
+    const previous = { framesDropped: 10, jitterBufferEmittedCount: 30, jitterBufferDelay: 1.5, totalDecodeTime: 0.2 };
+    const report = { framesDropped: 14, jitterBufferEmittedCount: 50, jitterBufferDelay: 2.5,
+        totalDecodeTime: 0.26, decoderImplementation: 'test-decoder', powerEfficientDecoder: false };
+    assert.equal(describe(report, previous, 10),
+        ' dropped=4 jitterOut=20 jitterDelayMs=50.0 decodeMsPerFrame=6.0 decoder=test-decoder powerEfficient=false');
+    assert.match(describe(report, null, 0), /dropped=- jitterOut=- jitterDelayMs=- decodeMsPerFrame=-/);
+});
+
 function fixture({ sendBeacon } = {}) {
     const requests = [];
     const tokens = [];

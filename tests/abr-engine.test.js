@@ -137,12 +137,12 @@ test('brief loss and a stable low-FPS source keep the current layer', () => {
     assert.equal(abr.engine.pendingTrackId, null);
 });
 
-test('sustained decode shortfall can downgrade even when no frame decodes', () => {
+test('a hard decode stall can downgrade before the FPS average recovers', () => {
     const abr = fixture();
     abr.advance(5_000);
     abr.hold(4, { fps: null });
     abr.hold(2, { fps: 0 });
-    assert.equal(abr.tick({ fps: 0 }).reason, 'fps_low');
+    assert.equal(abr.tick({ fps: 0 }).reason, 'decode_stall');
 });
 
 test('a browser capacity estimate speeds up a trial when it covers video and audio headroom', () => {
@@ -230,23 +230,46 @@ test('a browser stats FPS of 30 can upgrade despite bursty decoded counters', ()
     assert.equal(abr.tick({ sourceFps: 30, fps: 27, statsFps: 30 }).targetTrackId, 1);
 });
 
-test('one low interval decoded count does not erase healthy Stats FPS', () => {
+test('one low interval holds upgrades while keeping the stable observation window', () => {
     const abr = fixture(2);
     abr.hold(8);
-    const before = abr.engine.goodMediaStreak;
     abr.hold(1, { sourceFps: 30, fps: 20, statsFps: 30 });
-    assert.equal(abr.engine.goodMediaStreak, before + 1);
+    assert.equal(abr.engine.goodMediaStreak, 0);
     assert.ok(abr.engine.stableSince !== null);
     abr.hold(1);
     assert.equal(abr.engine.badMediaStreak, 0);
 });
 
-test('three low interval decoded counts still downgrade', () => {
+test('brief low FPS holds the current layer and a sustained low average drops one rung', () => {
+    const abr = fixture(0);
+    abr.hold(5);
+    abr.hold(3, { fps: 20, statsFps: 30 });
+    abr.hold(4, { fps: 20, statsFps: 20 });
+    const change = abr.tick({ fps: 20, statsFps: 20 });
+    assert.equal(change.reason, 'fps_low');
+    assert.equal(change.targetTrackId, 1);
+});
+
+test('a low-FPS downgrade on an established layer resumes upgrades after stable playback without a new backoff', () => {
     const abr = fixture(1);
     abr.hold(5);
-    const low = { sourceFps: 30, fps: 20, statsFps: 30 };
-    abr.hold(2, low);
-    assert.equal(abr.tick(low).reason, 'fps_low');
+    abr.hold(4, { fps: 20 });
+    assert.equal(abr.tick({ fps: 20 }).targetTrackId, 2);
+    assert.equal(abr.engine.upgradeBackoffUntil, 0);
+
+    abr.engine.notifyLayerSwitched(2);
+    abr.hold(19);
+    const recovery = abr.tick();
+    assert.equal(recovery.reason, 'stable_playback');
+    assert.equal(recovery.targetTrackId, 1);
+});
+
+test('the lowest layer keeps usable video and parks on audio only after sustained severe low FPS', () => {
+    const abr = fixture(2);
+    abr.hold(5);
+    abr.hold(20, { fps: 20 });
+    abr.hold(9, { fps: 12 });
+    assert.equal(abr.tick({ fps: 12 }).reason, 'audio_only');
 });
 
 test('an unavailable decoded FPS average prevents an upgrade', () => {
@@ -395,7 +418,7 @@ test('settling and missing samples do not accumulate low FPS', () => {
     const abr = fixture();
     abr.hold(6, { fps: 10 });
     abr.hold(1, { fps: 10, hasVideoSample: false });
-    abr.hold(2, { fps: 10 });
+    abr.hold(4, { fps: 10 });
     assert.equal(abr.tick({ fps: 10 }).reason, 'fps_low');
 });
 
@@ -537,6 +560,15 @@ test('audio-only recovers to the lowest video layer after sustained healthy audi
     assert.equal(decision.targetTrackId, 2);
     assert.equal(abr.engine.audioOnlyAuto, false);
     assert.equal(abr.engine.upgradeTrial.from, 9);
+});
+
+test('audio recovery keeps usable video even below the normal upgrade FPS threshold', () => {
+    const abr = parkOnAudio();
+    abr.hold(19, audioOnly);
+    assert.equal(abr.tick(audioOnly).reason, 'audio_recover');
+    abr.engine.notifyLayerSwitched(2);
+    abr.hold(10, { fps: 20 });
+    assert.equal(abr.engine.lastDecision, 'upgrade_confirmed');
 });
 
 test('a user-paused video is not auto-resumed by audio-only recovery', () => {

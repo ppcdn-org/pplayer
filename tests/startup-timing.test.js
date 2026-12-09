@@ -219,6 +219,14 @@ test('startup remains concise with no flag or the old debug flag', () => {
     }
 });
 
+test('verbose startup logging works with both orders of duplicate debug parameters', () => {
+    for (const search of ['?debug=1&bufferMs=200&debug=verbose', '?debug=verbose&debug=1']) {
+        const timing = mediaTimingFixture(search);
+        timing.startupMark('decision', '', timing.startupBegin());
+        assert.match(timing.logs.at(-1), /\[Startup\] decision/);
+    }
+});
+
 test('UDP starts without waiting; TCP can win with a substantially better measured RTT before first frame', async () => {
     const f = transportRaceFixture();
     await f.connect('udp', 425);
