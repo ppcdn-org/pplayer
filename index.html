@@ -5,7 +5,7 @@
     <link rel="icon" type="image/x-icon" href="favicon.ico">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>pplayer</title>
-    <link rel="stylesheet" href="app.css?v=20261111-2">
+    <link rel="stylesheet" href="app.css?v=20261209-pause-toolbar">
 </head>
 <body>
 
@@ -37,10 +37,12 @@
         <button id="appPauseVideoBtn" title="Pause Video" disabled>&#x23F8;</button>
         <button id="appPauseAudioBtn" title="Pause Audio" disabled>&#x23F8;</button>
         <button id="appMuteBtn" title="Unmute" disabled>&#x1F507;</button>
+        <input type="range" id="appVolumeSlider" class="volume-slider" min="0" max="100" step="1"
+               value="100" title="Volume 100%" aria-label="Volume" disabled>
         <button id="appSnapshotBtn" title="Snapshot" disabled>&#x1F4F7;</button>
         <button id="appRecordBtn" title="Record 60s (WebM)" disabled>&#x23FA;</button>
-        <button id="appFullscreenBtn" title="Fullscreen" disabled>&#x26F6;</button>
         <button id="appStatsBtn" title="Show / hide statistics" disabled>&#x1F4CA;</button>
+        <button id="appFullscreenBtn" class="push-right" title="Fullscreen" disabled>&#x26F6;</button>
     </div>
 </div>
 
@@ -50,7 +52,7 @@
     </div>
 </div>
 
-<script type="module" src="app.js?v=20261205-quiet-logs"></script>
+<script type="module" src="app.js?v=20261209-pause-toolbar"></script>
 
 </body>
 </html>

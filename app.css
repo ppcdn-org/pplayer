@@ -37,6 +37,51 @@ button { padding: 8px 14px; min-width: 40px; border: none; border-radius: 4px; f
 #appStatsBtn:hover { background: #0d9488; }
 button:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; animation: none; }
 
+/* Pins the fullscreen button to the far right of the controls row. */
+.push-right { margin-left: auto; }
+
+/* Volume slider: a normal horizontal track with a triangular drag handle. */
+.volume-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 96px;
+    height: 24px;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+}
+.volume-slider:disabled { opacity: 0.4; cursor: not-allowed; }
+.volume-slider::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, #00a5b5 var(--vol, 100%), #444 var(--vol, 100%));
+}
+.volume-slider::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, #00a5b5 var(--vol, 100%), #444 var(--vol, 100%));
+}
+.volume-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    margin-top: -6px;
+    border: none;
+    background: #00d8e8;
+    clip-path: polygon(50% 0, 100% 100%, 0 100%);
+    cursor: pointer;
+}
+.volume-slider::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border: none;
+    border-radius: 0;
+    background: #00d8e8;
+    clip-path: polygon(50% 0, 100% 100%, 0 100%);
+    cursor: pointer;
+}
+
 .ws-wrap { display: flex; align-items: center; gap: 5px; }
 .ws-status { width: 10px; height: 10px; border-radius: 50%; display: inline-block; background: #555; }
 .ws-connected { background: #28a745; box-shadow: 0 0 5px #28a745; }

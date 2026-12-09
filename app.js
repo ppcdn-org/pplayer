@@ -12,6 +12,7 @@ const ui = {
     pauseVideo: $('appPauseVideoBtn'),
     pauseAudio: $('appPauseAudioBtn'),
     mute: $('appMuteBtn'),
+    volume: $('appVolumeSlider'),
     snapshot: $('appSnapshotBtn'),
     record: $('appRecordBtn'),
     fullscreen: $('appFullscreenBtn'),
@@ -35,6 +36,8 @@ let playStartedAt = 0;
 let videoPaused = false;
 let audioPaused = false;
 let muted = true;
+let volume = 100;
+let lastAudibleVolume = 100;
 let statsVisible = true;
 let syncTimer = null;
 
@@ -55,6 +58,7 @@ function setControlsEnabled(enabled) {
     for (const button of [ui.pauseVideo, ui.pauseAudio, ui.mute, ui.snapshot, ui.record, ui.fullscreen, ui.stats]) {
         button.disabled = !enabled;
     }
+    ui.volume.disabled = !enabled;
     if (!enabled) ui.quality.disabled = true;
 }
 
@@ -71,6 +75,30 @@ function updatePauseAudioLabel() {
 function updateMuteLabel() {
     ui.mute.title = muted ? 'Unmute' : 'Mute';
     ui.mute.innerHTML = muted ? '&#x1F507;' : '&#x1F50A;';
+}
+
+// Local playback volume (0-100). Independent of mute, which only flips
+// video.muted; dragging the slider to 0 also mutes, raising it unmutes.
+function applyVolume(next) {
+    const clamped = Math.max(0, Math.min(100, Math.round(Number(next) || 0)));
+    volume = clamped;
+    if (clamped > 0) lastAudibleVolume = clamped;
+    if (player && player.video) player.video.volume = clamped / 100;
+    ui.volume.value = String(clamped);
+    ui.volume.style.setProperty('--vol', `${clamped}%`);
+    ui.volume.title = `Volume ${clamped}%`;
+}
+
+async function setMuted(next) {
+    if (muted === next) return;
+    muted = next;
+    try {
+        await (muted ? player.mute() : player.unmute());
+        updateMuteLabel();
+    } catch (error) {
+        muted = !muted;
+        setStatus(error.message, true);
+    }
 }
 
 function updateRecordLabel(recording) {
@@ -365,15 +393,15 @@ ui.pauseAudio.addEventListener('click', async () => {
     }
 });
 
-ui.mute.addEventListener('click', async () => {
-    muted = !muted;
-    try {
-        await (muted ? player.mute() : player.unmute());
-        updateMuteLabel();
-    } catch (error) {
-        muted = !muted;
-        setStatus(error.message, true);
-    }
+ui.mute.addEventListener('click', () => {
+    const next = !muted;
+    if (!next && volume === 0) applyVolume(lastAudibleVolume || 100);
+    setMuted(next);
+});
+
+ui.volume.addEventListener('input', () => {
+    applyVolume(ui.volume.value);
+    setMuted(volume === 0);
 });
 
 ui.snapshot.addEventListener('click', async () => {
@@ -418,6 +446,10 @@ ui.stream.addEventListener('keydown', (event) => {
 try {
     player = await PPPlayer.create({
         container: '#player',
+        // Use only the page's external toolbar, never the browser's native
+        // bar (whose click-to-pause would stop the stream when the video
+        // surface is clicked). Pause Video/Audio stay in the toolbar.
+        controls: false,
         onTracksInfo(tracks, activeId, meta) {
             fillQuality(tracks, activeId, meta || {});
             if (tracks.length) setWsStatus(true);
@@ -426,10 +458,13 @@ try {
             setWsStatus(true);
         },
     });
+    // Defensive: a click on the video must never toggle play/pause.
+    player.root.addEventListener('click', (event) => event.preventDefault());
     setControlsEnabled(false);
     updatePauseVideoLabel();
     updatePauseAudioLabel();
     updateMuteLabel();
+    applyVolume(volume);
     updateRecordLabel(false);
     await player.show_statistics();
     statsVisible = true;
