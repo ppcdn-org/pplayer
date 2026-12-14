@@ -63,6 +63,8 @@ function fixture({ sendBeacon, stalledFor = 820 } = {}) {
         let playStartedAt = Date.now();
         let activePlaybackPathName = 'edge';
         let videoFreezeSince = null;
+        const countRow = {};
+        const statsContainer = { querySelector: () => countRow };
         const DEFAULT_LAG_THRESHOLD_MS = 2000;
         ${section('const TELEMETRY_BATCH_SIZE', 'function postPlaySession(')}
         ${section('function reportFirstPresentedFrame(', '// Marks firstFrameAt')}
@@ -73,7 +75,7 @@ function fixture({ sendBeacon, stalledFor = 820 } = {}) {
             begin(config, id) { telemetrySession = openTelemetrySession(config, id); },
             end(beacon = false) { flushTelemetry({ all: true, beacon }); telemetrySession = null; },
             path(value) { activePlaybackPathName = value; },
-            emitTelemetry, reportFirstPresentedFrame, observeTelemetryIce, endPlaybackStall,
+            emitTelemetry, reportFirstPresentedFrame, observeTelemetryIce, endPlaybackStall, countRow,
         });
     `, {
         Date: Clock, TextEncoder, Blob, AbortController,
@@ -97,6 +99,7 @@ function fixture({ sendBeacon, stalledFor = 820 } = {}) {
         },
         lagTracker: {
             stalledSince: now - stalledFor,
+            playbackStallCount: 0,
             endStall() { this.stalledSince = null; return false; },
         },
     });
@@ -228,11 +231,13 @@ test('the playback lag callback fires once at the inclusive 2000 ms threshold', 
     const short = fixture({ stalledFor: 1999 });
     short.endPlaybackStall();
     assert.deepEqual(short.playbackLag, []);
+    assert.equal(short.countRow.textContent, undefined);
 
     const qualifying = fixture({ stalledFor: 2000 });
     qualifying.endPlaybackStall();
     qualifying.endPlaybackStall();
     assert.deepEqual(qualifying.playbackLag, [2000]);
+    assert.equal(qualifying.countRow.textContent, 1);
 });
 
 test('ABR emits the applied layer once and covers audio-only and video recovery', () => {

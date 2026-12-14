@@ -850,7 +850,7 @@ let fallbackHeavyLagP2P = null;
 // Playout buffer length: how much media the jitter buffer holds before
 // rendering, trading latency against resilience to jitter. Purely local -
 // nothing is negotiated with the server, and there is no UI control for it.
-// Defaults to 200 ms; a "bufferMs" query parameter can still
+// Defaults to 500 ms; a "bufferMs" query parameter can still
 // override it for testing.
 let bufferMs = parseBufferMs(new URLSearchParams(window.location.search).get('bufferMs')) ?? DEFAULT_BUFFER_MS;
 
@@ -2192,6 +2192,9 @@ function endPlaybackStall(now = Date.now()) {
     const duration = now - startedAt;
     lagTracker.endStall(now);
     if (duration >= DEFAULT_LAG_THRESHOLD_MS) {
+        lagTracker.playbackStallCount++;
+        const stallCount = statsContainer?.querySelector('[data-stall-count]');
+        if (stallCount) stallCount.textContent = lagTracker.playbackStallCount;
         try {
             window.pplayer?.onPlaybackLag?.(reader?.conf.url, duration);
         } catch (error) {
@@ -4347,7 +4350,11 @@ async function updateStats() {
             console.log(`[P2P-Stats] recv=${videoStats.packetsReceived || 0} bytes=${videoStats.bytesReceived || 0} framesReceived=${videoStats.framesReceived || 0} framesDecoded=${videoStats.framesDecoded || 0} fps=${videoStats.framesPerSecond || 0} lost=${videoStats.packetsLost || 0} nack=${videoStats.nackCount || 0}`);
         }
 
+        const hasAudioSample = audioStats && lastStats.audioReportId === audioStats.id &&
+            lastStats.audioPC === pc && deltaTime <= 3 && audioStats.bytesReceived >= lastStats.audioBytes;
         if (audioStats) {
+            lastStats.audioReportId = audioStats.id;
+            lastStats.audioPC = pc;
             audioKbps = ((audioStats.bytesReceived - lastStats.audioBytes) * 8 / deltaTime / 1000);
             const aLoss = (audioStats.packetsLost || 0) - (lastStats.audioPacketsLost || 0);
             const aRecv = (audioStats.packetsReceived || 0) - (lastStats.audioPacketsReceived || 0);
@@ -4588,103 +4595,55 @@ async function updateStats() {
             );
         }
         // --- Render UI ---
-        let html = '';
-
-        // Which path is actually carrying media right now: "p2p" (direct to
-        // the publisher, selected by the race) or "edge-node" (via the edge).
-        // activePlaybackPathName is maintained by the reader/race already (it
-        // is also what latency reporting uses).
-        html += renderStatGroup('Connection', {
+        let html = renderStatGroup('Connection', {
             'Type': activePlaybackPathName === 'p2p' ? 'p2p' : 'edge-node',
-            'edge-node-name': activePlaybackPathName === 'p2p' ? '' : (activeEdgeNodeName || '')
+            'edge-node-name': activePlaybackPathName === 'p2p' ? null : activeEdgeNodeName,
         });
 
-        if (videoStats) {
-            const displayW = video.videoWidth || videoStats.frameWidth || 0;
-            const displayH = video.videoHeight || videoStats.frameHeight || 0;
-            
-            // [Added] Get the video codec name
-            // mimeType is usually "video/H264"; keep only the part after the slash
-            const vMime = videoStats.codecId && codecs.get(videoStats.codecId);
-            const vCodec = (vMime && vMime.split('/')[1]) || negotiatedCodecs.video || 'N/A';
+        const displayW = videoStats && (video.videoWidth || videoStats.frameWidth);
+        const displayH = videoStats && (video.videoHeight || videoStats.frameHeight);
+        const videoMime = codecs.get(videoStats?.codecId);
+        const audioMime = codecs.get(audioStats?.codecId);
+        html += renderStatGroup('Video', {
+            'Codec': videoMime?.split('/')[1] || negotiatedCodecs.video,
+            'Resolution': displayW && displayH ? `${displayW}x${displayH}` : null,
+            'Recv Bitrate': hasVideoSample ? `${videoKbps.toFixed(0)} kbps` : null,
+            'FPS (5s avg)': averageDecodedFps?.toFixed(1),
+        });
+        html += renderStatGroup('Audio', {
+            'Codec': audioMime?.split('/')[1] || negotiatedCodecs.audio,
+            'Recv Bitrate': hasAudioSample ? `${audioKbps.toFixed(0)} kbps` : null,
+            'Jitter': Number.isFinite(audioStats?.jitter) ? `${(audioStats.jitter * 1000).toFixed(1)} ms` : null,
+        });
 
-            html += renderStatGroup('Video', {
-                'Codec': vCodec, // [display]
-                'Resolution': `${displayW}x${displayH}`,
-                'Recv Bitrate': `${videoKbps.toFixed(0)} kbps`,
-                'FPS (5s avg)': averageDecodedFps?.toFixed(1) ?? '--'
-            });
+        const p2pFresh = lastP2PDelayMs !== null && (Date.now() - lastP2PDelayAt) < P2P_DELAY_STALE_MS;
+        const p2pMeasured = p2pFresh &&
+            lastP2PDelayMs >= P2P_DELAY_MIN_PLAUSIBLE_MS && lastP2PDelayMs <= P2P_DELAY_MAX_PLAUSIBLE_MS;
+        // Catch-up uses a fresh end-to-end measurement so the jitter buffer
+        // target itself cannot trigger a catch-up.
+        if (networkStats) catchUpController.update(p2pMeasured ? lastP2PDelayMs : null);
+        let p2pLabel = null;
+        if (p2pMeasured) {
+            p2pLabel = `${lastP2PDelayMs.toFixed(0)} ms (${lastP2PDelaySource === 'sei' ? 'SEI' : 'Relay'})`;
+        } else if (rttMs !== null || jitterBufferMs > 0) {
+            p2pLabel = `~${estimatedP2PDelayMs.toFixed(0)} ms (est.)`;
         }
 
-        if (audioStats) {
-            // [Added] Get the audio codec name
-            const aMime = audioStats.codecId && codecs.get(audioStats.codecId);
-            const aCodec = (aMime && aMime.split('/')[1]) || negotiatedCodecs.audio || 'N/A';
+        const videoLoadTimeMs = (playStartedAt && firstFrameAt) ? Math.max(0, firstFrameAt - playStartedAt) : null;
+        html += renderStatGroup('Network', {
+            'Video Load Time': {
+                text: videoLoadTimeMs === null ? null : `${videoLoadTimeMs} ms`,
+                title: 'Time from sending the play request to decoding the first video frame (the same costTime reported to ppcenter).',
+            },
+            'RTT (media)': {
+                text: rttMs === null ? null : (rttMs < 1 ? '<1 ms' : `${rttMs.toFixed(1)} ms`),
+                title: 'Media-path RTT: the selected WebRTC candidate pair\'s round-trip (viewer to edge node, or to publisher over P2P).',
+            },
+            'P2P Delay': p2pLabel && p2pLabel + (catchUpController.catchingUp ? ' (catching up)' : ''),
+            'Stall Count': lagTracker.playbackStallCount,
+        });
 
-            html += renderStatGroup('Audio', {
-                'Codec': aCodec, // [display]
-                'Recv Bitrate': `${audioKbps.toFixed(0)} kbps`,
-                'Jitter': `${(audioStats.jitter * 1000).toFixed(1)} ms`
-            });
-        }
-
-        if (networkStats) {
-            const p2pFresh = lastP2PDelayMs !== null && (Date.now() - lastP2PDelayAt) < P2P_DELAY_STALE_MS;
-            // A fresh measurement outside [MIN_PLAUSIBLE, MAX_PLAUSIBLE] is a
-            // clock artifact rather than a real delay (see the const comments
-            // above) - fall back to the RTT/jitter-buffer estimate instead of
-            // showing a negative or absurdly large number.
-            const p2pImplausible = p2pFresh &&
-                (lastP2PDelayMs < P2P_DELAY_MIN_PLAUSIBLE_MS || lastP2PDelayMs > P2P_DELAY_MAX_PLAUSIBLE_MS);
-            // The real measurement (SEI whenever encoded streams are
-            // available, otherwise the server relay) wins whenever it is
-            // fresh and plausible; the RTT + jitter-buffer estimate only
-            // covers the cold-start window / unsupported browsers and is
-            // always labelled "(est.)" so it is never mistaken for a
-            // measurement.
-            const p2pLabel = !p2pFresh || p2pImplausible
-                ? `~${estimatedP2PDelayMs.toFixed(0)} ms (est.)`
-                : `${lastP2PDelayMs.toFixed(0)} ms (${lastP2PDelaySource === 'sei' ? 'SEI' : 'Relay'})`;
-
-            // Only chase a measurement that's both fresh and plausible - the
-            // same gate the displayed label uses. The RTT/jitter-buffer
-            // estimate is deliberately not used here even as a fallback: it
-            // already includes the jitter buffer, so it can't distinguish
-            // "buffer is at its configured size" from "buffer has grown and
-            // needs draining", which is exactly what catch-up needs to tell
-            // apart.
-            catchUpController.update(p2pFresh && !p2pImplausible ? lastP2PDelayMs : null);
-
-            // Video load time is the same costTime the outcome beacon reports:
-            // the wall-clock gap from sending the play request (playStartedAt)
-            // to decoding the first video frame (firstFrameAt). It stays at its
-            // settled value for the rest of the session, so it is a cold-start
-            // metric rather than a live one.
-            const videoLoadTimeMs = (playStartedAt && firstFrameAt)
-                ? Math.max(0, firstFrameAt - playStartedAt)
-                : null;
-            const netRows = {
-                'Video Load Time': {
-                    text: videoLoadTimeMs === null ? '--' : `${videoLoadTimeMs} ms`,
-                    title: 'Time from sending the play request to decoding the first video frame (the same costTime reported to ppcenter).',
-                },
-                // Media-path RTT only (see above): the selected candidate
-                // pair's own RTCP sample. Sub-millisecond paths read "<1 ms"
-                // rather than a rounded "0.0 ms", and "—" means the selected
-                // pair has no fresh sample (common on a recvonly P2P leg),
-                // NOT that the path is broken. The title notes the source so
-                // it is not confused with TimeSync's (much smaller) ppcenter
-                // clock-sync RTT.
-                'RTT (media)': {
-                    text: rttMs === null ? '—' : (rttMs < 1 ? '<1 ms' : `${rttMs.toFixed(1)} ms`),
-                    title: 'Media-path RTT: the selected WebRTC candidate pair\'s round-trip (viewer <-> edge node, or <-> publisher over P2P). Not the ppcenter clock-sync RTT (TimeSync), which is a different, smaller number.',
-                },
-                'P2P Delay': p2pLabel + (catchUpController.catchingUp ? ' (catching up)' : ''),
-            };
-            html += renderStatGroup('Network', netRows);
-        }
-
-        if (html) statsContainer.innerHTML = html;
+        statsContainer.innerHTML = html;
 
         // ── LATENCY_REPORT: send e2e metrics to server every second ──
         if (controlClient && controlClient.ws && controlClient.ws.readyState === WebSocket.OPEN) {
@@ -4726,9 +4685,10 @@ function renderStatGroup(title, data) {
         // A value may be a plain string, or {text, title} to attach a tooltip
         // explaining where the number comes from (e.g. the media-path RTT).
         const isObj = value && typeof value === 'object';
-        const text = isObj ? value.text : value;
+        const text = (isObj ? value.text : value) ?? 'N/A';
+        const count = key === 'Stall Count' ? ' data-stall-count' : '';
         const tip = isObj && value.title ? ` title="${value.title}"` : '';
-        rows += `<div class="stat-row"${tip}><span class="stat-key">${key}:</span><span class="stat-val">${text}</span></div>`;
+        rows += `<div class="stat-row"${tip}><span class="stat-key">${key}:</span><span class="stat-val"${count}>${text === '' ? 'N/A' : text}</span></div>`;
     }
     return `<div class="stat-group"><div class="stat-title">${title}</div>${rows}</div>`;
 }
@@ -9019,7 +8979,7 @@ const MIN_BUFFER_MS = 50;
 const MAX_BUFFER_MS = 1000;
 
 // Default browser jitter-buffer target for both audio and video receivers.
-const DEFAULT_BUFFER_MS = 200;
+const DEFAULT_BUFFER_MS = 500;
 
 // parseBufferMs reads the raw "bufferMs" query value and clamps it into the
 // supported [50, 1000] range. Missing/invalid input returns null rather than
@@ -9511,9 +9471,7 @@ const DEFAULT_LAG_THRESHOLD_MS = 2000;
 class LagTracker {
     constructor({ thresholdMs = DEFAULT_LAG_THRESHOLD_MS } = {}) {
         this.thresholdMs = thresholdMs;
-        this.count = 0;
-        this.durationMs = 0;
-        this.stalledSince = null;
+        this.reset();
     }
 
     // Called when playback is expected to be advancing but is not.
@@ -9540,6 +9498,7 @@ class LagTracker {
 
     reset() {
         this.count = 0;
+        this.playbackStallCount = 0;
         this.durationMs = 0;
         this.stalledSince = null;
     }
