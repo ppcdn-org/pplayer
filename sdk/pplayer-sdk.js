@@ -808,6 +808,7 @@ catchUpController.setEnabled(CATCHUP_ENABLED);
 let abrDowngradeAt = 0;
 let mediaRttHighStreak = 0;
 let lowLayerUdpObservation = null;
+let highLayerUdpObservation = null;
 // If auto audio-only itself receives no audio, the session really is stuck
 // (the old StallWatchdog restart scenario); restart instead of leaving a
 // silent snapshot on screen forever.
@@ -1084,6 +1085,12 @@ let fpsLowReportPending = false;
 let initialHeightApplied = false;
 let sdkLastPlayOptions = null;
 let pendingQualityTarget = null;
+// Tencent parity: 1440p/1080p/720p connect over TCP, 360p and audio-only over
+// UDP. Auto mode keeps the SDK's UDP/TCP startup race because the layer is only
+// known after the WHEP session exists. Resolved once per play() so reconnects
+// reuse the same transport.
+const ICE_TCP_MIN_HEIGHT = 720;
+let sessionIceTransport = null;
 // Last decoded MediaStream of the active path. Kept separately from
 // video.srcObject because a parked session pauses the element but must keep
 // the receiver/decoder warm for the next play.
@@ -2461,6 +2468,8 @@ recordBtn.onclick = () => {
 
 function applyLayerSelection(val) {
     if (val === "auto") {
+        sessionIceTransport = null;
+        highLayerUdpObservation = null;
         abrEngine.setAutoMode(true);
         if (videoPaused || abrEngine.currentTrackId === abrEngine.audioTrackId) {
             const lowestVideo = abrEngine.videoTrackIds[0];
@@ -2473,6 +2482,7 @@ function applyLayerSelection(val) {
         const trackId = parseInt(val);
         if (!isNaN(trackId) && controlClient) {
             console.log(`[UI] Manual select track: ${trackId}`);
+            applyQualityIceTransport(trackId);
             // Tell the engine this was a manual switch so it updates its internal state
             abrEngine.notifyManualSwitch(trackId);
             switchMediaTrack(trackId, 'manual_user');
@@ -2519,6 +2529,38 @@ function ensurePlaybackCodec() {
 function requestedInitialHeight(params) {
     const height = Math.round(Number(params.get('initialHeight')));
     return Number.isFinite(height) && height > 0 ? Math.max(144, Math.min(2160, height)) : 0;
+}
+
+// Layer labels are heights ("1080p"); a bare numeric track id is not a height.
+function iceTransportForLayerHeight(height) {
+    if (!Number.isFinite(height) || height <= 0) return null;
+    return height >= ICE_TCP_MIN_HEIGHT ? 'tcp' : 'udp';
+}
+
+function iceTransportForQuality(quality) {
+    const raw = String(quality ?? '').trim();
+    if (!raw || /^(auto|abr|-1)$/i.test(raw)) return null;
+    const match = /^(\d{3,4})\s*p?$/i.exec(raw);
+    return match ? iceTransportForLayerHeight(Number(match[1])) : null;
+}
+
+// An explicit iceTransport wins; otherwise the pinned layer label (the page
+// passes the ppcdn quality <option> text through play()) or the initialHeight
+// override picks the transport. Nothing requested leaves the SDK's own
+// adaptive UDP/TCP selection untouched.
+function resolveSessionIceTransport(opts, url) {
+    const explicit = String(opts?.iceTransport || '').trim().toLowerCase();
+    if (explicit === 'tcp' || explicit === 'udp') return explicit;
+    const fromQuality = iceTransportForQuality(opts?.quality);
+    if (fromQuality) return fromQuality;
+    let height = 0;
+    if (url) {
+        try {
+            height = requestedInitialHeight(new URL(url, window.location.href).searchParams);
+        } catch {}
+    }
+    if (!height) height = requestedInitialHeight(new URLSearchParams(window.location.search));
+    return iceTransportForLayerHeight(height);
 }
 
 // An explicit playback setting may select a starting layer before ICE
@@ -2592,7 +2634,13 @@ function negotiateAndConnect(generation, url, codecType, platform) {
     updatePlaybackCodecStatus(codecType);
     const trace = startupTrace;
     const rememberedTransport = platform && readRememberedIceTransport(url);
-    const race = platform && !rememberedTransport ? createEdgeTransportRace(url, generation) : null;
+    // A pinned high layer skips the race and connects straight over TCP; a
+    // pinned lower layer connects over UDP. Auto keeps the RTT race.
+    const requestedTransport = platform ? sessionIceTransport : null;
+    if (requestedTransport) {
+        console.log(`[ICE] requested transport=${requestedTransport} (quality) stream=${manualStream?.streamName || '-'}`);
+    }
+    const race = platform && !rememberedTransport && !requestedTransport ? createEdgeTransportRace(url, generation) : null;
     edgeTransportRace = race;
 
     const createReader = (transport) => {
@@ -2780,7 +2828,7 @@ function negotiateAndConnect(generation, url, codecType, platform) {
         }
     }
 
-    reader = createReader(race ? 'udp' : rememberedTransport || undefined);
+    reader = createReader(race ? 'udp' : requestedTransport || rememberedTransport || undefined);
     if (race) createReader('tcp');
 }
 
@@ -2986,6 +3034,68 @@ function maybeSwitchLowLayerToTcp(pc, pair, byId, eligible) {
     return true;
 }
 
+// Tencent sends its 1440p/1080p/720p rungs over TCP. PPCDN's simulcast ladder
+// maps that to layers of 720p and above: once such a layer stays settled on UDP,
+// renegotiate this WHEP session over TCP once (the startup race only covers
+// auto cold starts).
+const HIGH_LAYER_TCP_SETTLE_MS = 10000;
+
+function trackShortSide(track) {
+    const w = Number(track?.width) || 0;
+    const h = Number(track?.height) || 0;
+    return w > 0 && h > 0 ? Math.min(w, h) : (w || h);
+}
+
+function activeVideoLayerHeight() {
+    const track = abrEngine.trackRegistry?.[abrEngine.currentTrackId];
+    return track && track.type === 'video' ? trackShortSide(track) : 0;
+}
+
+// A manual pick moves the next connection with it (Tencent reattaches per
+// quality). Picking a TCP rung (720p and above) while the live session runs
+// over UDP also renegotiates it over TCP once; TCP->UDP waits for the next
+// session.
+function applyQualityIceTransport(trackId) {
+    const track = abrEngine.trackRegistry?.[trackId];
+    const transport = iceTransportForLayerHeight(trackShortSide(track));
+    sessionIceTransport = transport;
+    highLayerUdpObservation = null;
+    if (transport !== 'tcp' || !reader) return;
+    reader.highLayerTcpAttempted = true;
+    if (!reader.forceTcp && reader.conf?.transportTrial == null &&
+        reader.lastAnswerHasTcp === true && reader.canSwitchTransport() && reader.restartWithTcp()) {
+        console.warn('[ICE] manual top-layer pick; re-negotiating this WHEP session over TCP');
+    }
+}
+
+function maybeSwitchHighLayerToTcp(pc, pair, byId, eligible) {
+    const { currentTrackId, layerSettledAt } = abrEngine;
+    const height = activeVideoLayerHeight();
+    if (!eligible || reader.highLayerTcpAttempted || currentTrackId === abrEngine.audioTrackId ||
+        height < ICE_TCP_MIN_HEIGHT || pair?.state !== 'succeeded' ||
+        candidatePairProtocol(pair, byId) !== 'udp') {
+        highLayerUdpObservation = null;
+        return false;
+    }
+
+    const now = performance.now();
+    const observation = highLayerUdpObservation;
+    if (observation?.pc !== pc || observation.trackId !== currentTrackId ||
+        observation.layerSettledAt !== layerSettledAt || observation.visibilityRevision !== playbackVisibilityRevision) {
+        highLayerUdpObservation = {
+            pc, trackId: currentTrackId, layerSettledAt,
+            visibilityRevision: playbackVisibilityRevision, since: now,
+        };
+        return false;
+    }
+    if (now - observation.since < HIGH_LAYER_TCP_SETTLE_MS || !reader.restartWithTcp()) return false;
+
+    reader.highLayerTcpAttempted = true;
+    highLayerUdpObservation = null;
+    console.warn(`[ICE] ${height}p video layer on UDP for ${Math.floor((now - observation.since) / 1000)}s; retrying over TCP`);
+    return true;
+}
+
 function retryStartupOverTcp(reader, selected) {
     const threshold = clampTcpFallbackRtt(sdkConfig().tcpFallbackRttMs);
     if (firstFrameAt !== null || !shouldTryTcp(selected, threshold) || reader.forceTcp || reader.tcpFallbackAttempted ||
@@ -3070,6 +3180,7 @@ function resetSessionState() {
     hevcFallbackUsed = false;
     codecPathFallback = false;
     lowLayerUdpObservation = null;
+    highLayerUdpObservation = null;
     lastStats = {
         videoBytes: 0, audioBytes: 0,
         videoPacketsLost: 0, audioPacketsLost: 0,
@@ -4115,6 +4226,7 @@ function updateLayerSelectUI(tracks, activeId) {
 
 function stopStream() {
     stopStartupMediaStats(startupTrace);
+    sessionIceTransport = null;
     if (firstFrameCallbackId !== null) video.cancelVideoFrameCallback?.(firstFrameCallbackId);
     firstFrameCallbackId = null;
     const transportRace = edgeTransportRace;
@@ -4219,6 +4331,7 @@ async function updateStats() {
     const pc = playbackPeer();
     if (pc?.connectionState !== 'connected' && pc?.connectionState !== 'checking') {
         lowLayerUdpObservation = null;
+        highLayerUdpObservation = null;
         if (heavyLagAudio) {
             heavyLagAudio.useLowest = true;
             heavyLagAudio.pauseSent = false;
@@ -4569,6 +4682,8 @@ async function updateStats() {
             !controlClient?.ws || controlClient.ws.readyState !== WebSocket.OPEN
                 ? 'control_disconnected' : 'evaluated';
         if (maybeSwitchLowLayerToTcp(pc, pair, byId, edgeTcpAvailable &&
+            abrPhase === 'evaluated' && videoActiveForAbr && !video.paused && lastVideoPlaybackPeer === pc)) return;
+        if (maybeSwitchHighLayerToTcp(pc, pair, byId, edgeTcpAvailable &&
             abrPhase === 'evaluated' && videoActiveForAbr && !video.paused && lastVideoPlaybackPeer === pc)) return;
         let downgradeReason = '';
         if (abrPhase === 'evaluated') {
@@ -4993,6 +5108,7 @@ async function apiPlay(input = {}) {
         lastStartManual = false;
         resetSessionState();
         pendingQualityTarget = opts.quality !== undefined ? opts.quality : null;
+        sessionIceTransport = resolveSessionIceTransport(opts, url);
         await startDirectWhepUrl(url, generation, ppcenter);
         return true;
     }
@@ -5025,6 +5141,7 @@ async function apiPlay(input = {}) {
 
     resetSessionState();
     pendingQualityTarget = opts.quality !== undefined ? opts.quality : null;
+    sessionIceTransport = resolveSessionIceTransport(opts);
     ensurePlaybackCodec();
 
     try {
@@ -5771,6 +5888,8 @@ class MediaMTXWebRTCReader {
     this.tcpFallbackAttempted = false;
     // A failed low-layer retry should not interrupt playback every two minutes.
     this.lowLayerTcpAttempted = false;
+    // The high-layer (720p and above) TCP routing runs once per reader.
+    this.highLayerTcpAttempted = false;
     // The ICE-connected early check runs once per reader.
     this.tcpEarlyChecked = false;
     // Consecutive WHEP 404s; see STREAM_GONE_MAX_404.

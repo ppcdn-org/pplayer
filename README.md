@@ -156,7 +156,8 @@ Common `PPPlayer.create()` options:
   appId, streamName, codec,
   url: 'https://.../whep',
   ppcenter, p2p, txTime, txSecret,
-  quality: 'auto' | trackId
+  quality: 'auto' | trackId | '1080p',
+  iceTransport: 'tcp' | 'udp'   // optional first-session override
 }
 ```
 
@@ -234,6 +235,8 @@ ABR decisions run entirely in the client using WebRTC receive statistics (loss, 
   `localStorage["pplayer.iceTransport.v1"]` with a **30-minute** TTL.
 - If media RTT exceeds 2 seconds (two consecutive 1Hz samples), the current WHEP session is renegotiated over TCP.
 - Auto playback on the lowest video layer over UDP for 120 continuous seconds in the foreground tries TCP once per edge reader when TCP is available.
+- A requested starting layer picks the transport: 720p and above (including 1080p and 1440p) connect over TCP, 360p and audio-only over UDP. `iceTransport: 'tcp' | 'udp'` overrides it, and auto playback keeps the parallel UDP/TCP race because the layer is only known after the WHEP session exists.
+- When playback settles on a 720p-or-above layer over UDP for 10 continuous seconds in the foreground, the current session is renegotiated over TCP once per reader. Picking such a layer by hand does it immediately; switching down to a lower layer takes effect on the next session.
 
 ### Background, audio, and visibility
 
@@ -284,7 +287,7 @@ For weak-network debugging, use `RTT (media)`, loss, and FPS. Chrome DevTools 3G
 node --test tests/*.test.js
 ```
 
-The tests cover ABR up/down switches, audio-only fallback, RTT limits, low-battery caps, ICE fallback policy, and related behavior.
+The tests cover ABR up/down switches, audio-only fallback, RTT limits, low-battery caps, ICE fallback policy, quality-based ICE routing, and related behavior.
 
 ## Deployment
 
