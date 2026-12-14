@@ -381,7 +381,7 @@ function heavyLagFixture(connectionState = 'connected') {
     `, {
         video, MediaStream, abrEngine, controlClient,
         activePlaybackPath: { pc }, reader: null, WebSocket: { OPEN: 1 },
-        performance: { now: () => now }, document: { hidden: false }, clearTimeout,
+        Date: { now: () => now }, window: {}, document: { hidden: false }, clearTimeout,
         firstFrameDecoded: true, videoPaused: false, audioPaused: false, streamParked: false,
         currentMediaStream: source, lastVideoTrackId: null, pendingLayerRender: null,
         previousTrackType: 'video', ABR_REASON_AUTO_BANDWIDTH: 'auto_bandwidth',

@@ -216,6 +216,18 @@ class PPPlayer {
     if (typeof this.options.onFrameTimestamp === 'function') {
       this.api.onFrameTimestamp = this.options.onFrameTimestamp;
     }
+    if (typeof this.options.onHeavyLag === 'function') {
+      this.api.onHeavyLag = this.options.onHeavyLag;
+    }
+    if (typeof this.options.onPlaybackLag === 'function') {
+      this.api.onPlaybackLag = this.options.onPlaybackLag;
+    }
+    if (typeof this.options.onPlaySessionStart === 'function') {
+      this.api.onPlaySessionStart = this.options.onPlaySessionStart;
+    }
+    if (typeof this.options.onPlaySessionEnd === 'function') {
+      this.api.onPlaySessionEnd = this.options.onPlaySessionEnd;
+    }
     if (typeof this.options.onReady === 'function') {
       this.options.onReady(this);
     }
@@ -404,7 +416,7 @@ const { isValidObsTimestampMessage, computeDelayMs } = __require("/obs-timestamp
 const { parseBufferMs, applyPlayoutBuffer, DEFAULT_BUFFER_MS } = __require("/buffer-config.mjs");
 const { CatchUpController, DEFAULT_TARGET_MS } = __require("/catchup-controller.mjs");
 const { StallWatchdog } = __require("/stall-watchdog.mjs");
-const { LagTracker } = __require("/lag-tracker.mjs");
+const { LagTracker, DEFAULT_LAG_THRESHOLD_MS } = __require("/lag-tracker.mjs");
 
 // Edge SDP budget: the 1440p publish's top H264 layer is 5000 kbps now, so
 // the old fixed 2500 no longer described the stream.
@@ -490,6 +502,7 @@ const TCP_FALLBACK_MIN_INCOMING_BPS = 2_500_000;
 // the existing WHEP session over the edge's TCP listener.
 const MEDIA_RTT_TCP_RECONNECT_MS = 2000;
 const MEDIA_RTT_TCP_CONFIRMATIONS = 2;
+const LOW_LAYER_TCP_RECONNECT_MS = 120_000;
 const TOKEN_CACHE_MARGIN_MS = 30000;
 const viewerTokenCache = new Map();
 let natProbeGraceMs = DEFAULT_NAT_PROBE_GRACE_MS;
@@ -794,6 +807,7 @@ catchUpController.setEnabled(CATCHUP_ENABLED);
 // ever arriving in the first place.
 let abrDowngradeAt = 0;
 let mediaRttHighStreak = 0;
+let lowLayerUdpObservation = null;
 // If auto audio-only itself receives no audio, the session really is stuck
 // (the old StallWatchdog restart scenario); restart instead of leaving a
 // silent snapshot on screen forever.
@@ -836,7 +850,7 @@ let fallbackHeavyLagP2P = null;
 // Playout buffer length: how much media the jitter buffer holds before
 // rendering, trading latency against resilience to jitter. Purely local -
 // nothing is negotiated with the server, and there is no UI control for it.
-// Defaults to DEFAULT_BUFFER_MS (50ms); a "bufferMs" query parameter can still
+// Defaults to 200 ms; a "bufferMs" query parameter can still
 // override it for testing.
 let bufferMs = parseBufferMs(new URLSearchParams(window.location.search).get('bufferMs')) ?? DEFAULT_BUFFER_MS;
 
@@ -1492,13 +1506,18 @@ function syncHeavyLagAudio() {
     }
 }
 
-function enterHeavyLagAudio() {
+function enterHeavyLagAudio(lagDuration) {
     if (heavyLagAudio || videoPaused || document.hidden || streamParked ||
         !video.srcObject || (!firstFrameDecoded && firstFrameAt === null)) return;
     const pc = playbackPeer();
     const sourcePeer = lastVideoPlaybackPeer || pc;
     heavyLagAudio = { pc: sourcePeer, useLowest: pc?.connectionState !== 'connected' || pc !== sourcePeer };
     clearHeavyLagTimer();
+    try {
+        window.pplayer?.onHeavyLag?.(reader?.conf.url, Math.round(lagDuration));
+    } catch (error) {
+        console.warn('[pplayer] onHeavyLag callback failed:', error);
+    }
     captureAudioOnlyCover();
     videoPaused = true;
     audioPaused = false;
@@ -1515,16 +1534,21 @@ function enterHeavyLagAudio() {
 }
 
 function checkVideoFreeze(stalled) {
-    if (!stalled || videoPaused || document.hidden || streamParked ||
+    if (videoPaused || video.paused || document.hidden || streamParked ||
         (!firstFrameDecoded && firstFrameAt === null) || !video.srcObject) {
         videoFreezeSince = null;
         return;
     }
-    const now = performance.now();
+    if (!stalled) {
+        if (videoFreezeSince !== null && lagTracker.stalledSince === null) endPlaybackStall();
+        videoFreezeSince = null;
+        return;
+    }
+    const now = Date.now();
     videoFreezeSince ??= now;
-    if (now - videoFreezeSince > HEAVY_LAG_MS) {
-        endPlaybackStall();
-        enterHeavyLagAudio();
+    const lagDuration = now - videoFreezeSince;
+    if (lagDuration > HEAVY_LAG_MS) {
+        enterHeavyLagAudio(endPlaybackStall(now));
     }
 }
 
@@ -1749,6 +1773,14 @@ function playSessionAuthFields(playConfig) {
     };
 }
 
+function notifyPlaySessionEvent(name, ...args) {
+    try {
+        window.pplayer?.[name]?.(...args);
+    } catch (error) {
+        console.warn(`[pplayer] ${name} callback failed:`, error);
+    }
+}
+
 function postPlaySession(path, body, { beacon = false } = {}) {
     if (!activePlayConfig) return;
     const url = new URL(path, activePlayConfig.ppcenter).toString();
@@ -1789,6 +1821,7 @@ function startPlaySession(playConfig, path, costTimeMs = 0) {
         qualityLevel: currentQualityLevel(),
     });
     playSessionStartedAt = Date.now();
+    notifyPlaySessionEvent('onPlaySessionStart', reader?.conf.url, costTimeMs, currentQualityLevel());
     if (playSessionHeartbeatTimer) clearInterval(playSessionHeartbeatTimer);
     playSessionHeartbeatTimer = setInterval(() => {
         if (!playSessionId || !activePlayConfig) return;
@@ -1834,6 +1867,7 @@ function stopPlaySession(reason = 'client_stopped', { beacon = false } = {}) {
             lagCount: lagTracker.count,
             lagDurationMs: Math.round(lagTracker.durationMs),
         }, { beacon });
+        notifyPlaySessionEvent('onPlaySessionEnd', Math.max(0, Date.now() - playSessionStartedAt));
     }
     flushTelemetry({ beacon, all: true });
     playSessionId = null;
@@ -2144,34 +2178,46 @@ video.addEventListener('waiting', () => {
     if (heavyLagTimer === null) {
         heavyLagTimer = setTimeout(() => {
             heavyLagTimer = null;
-            if (endPlaybackStall()) enterHeavyLagAudio();
+            if (lagTracker.stalledSince === null) return;
+            const lagDuration = endPlaybackStall();
+            if (lagDuration > HEAVY_LAG_MS) enterHeavyLagAudio(lagDuration);
         }, HEAVY_LAG_MS + 1);
     }
 });
 
 function endPlaybackStall(now = Date.now()) {
-    const startedAt = lagTracker.stalledSince;
-    const counted = lagTracker.endStall(now);
-    if (startedAt !== null && now > startedAt && telemetrySession) {
+    const waitingSince = lagTracker.stalledSince;
+    const startedAt = Math.min(waitingSince ?? now, videoFreezeSince ?? now);
+    videoFreezeSince = null;
+    const duration = now - startedAt;
+    lagTracker.endStall(now);
+    if (duration >= DEFAULT_LAG_THRESHOLD_MS) {
+        try {
+            window.pplayer?.onPlaybackLag?.(reader?.conf.url, duration);
+        } catch (error) {
+            console.warn('[pplayer] onPlaybackLag callback failed:', error);
+        }
+    }
+    if (waitingSince !== null && now > waitingSince && telemetrySession) {
         emitTelemetry('rebuffer', {
             count: ++telemetrySession.stallCount,
-            durationMs: now - startedAt,
+            durationMs: now - waitingSince,
             path: activePlaybackPathName || 'edge',
         });
     }
-    return counted;
+    return duration;
 }
 
 video.addEventListener('playing', () => {
     if (video.srcObject) startupMark('media-playing', `readyState=${video.readyState} hidden=${document.hidden}`, startupTrace, 'media-attached');
     playbackDebugLog('[Video] State: PLAYING');
     clearHeavyLagTimer();
-    const now = Date.now();
-    const heavy = lagTracker.stalledSince !== null && now - lagTracker.stalledSince > HEAVY_LAG_MS;
-    if (endPlaybackStall(now)) {
+    const previousCount = lagTracker.count;
+    const lagDuration = endPlaybackStall();
+    if (lagTracker.count > previousCount) {
         console.log(`[Lag] Rebuffering: ${lagTracker.count} event(s), ${Math.round(lagTracker.durationMs)} ms total`);
     }
-    if (heavy) enterHeavyLagAudio();
+    if (lagDuration > HEAVY_LAG_MS) enterHeavyLagAudio(lagDuration);
 });
 
 video.addEventListener('pause', () => {
@@ -2756,6 +2802,11 @@ function selectedCandidatePairOf(stats) {
     };
 }
 
+function candidatePairProtocol(pair, byId) {
+    return String(byId.get(pair.remoteCandidateId)?.protocol ||
+        byId.get(pair.localCandidateId)?.protocol || '').toLowerCase();
+}
+
 // Report startup evidence from the selected ICE pair.
 function logSelectedCandidatePair(pc) {
     if (!pc || typeof pc.getStats !== 'function') return Promise.resolve(null);
@@ -2769,7 +2820,7 @@ function logSelectedCandidatePair(pc) {
             : '?';
         const rttMs = Number.isFinite(pair.currentRoundTripTime) && pair.currentRoundTripTime > 0
             ? pair.currentRoundTripTime * 1000 : null;
-        const protocol = String((remote && remote.protocol) || (local && local.protocol) || '').toLowerCase();
+        const protocol = candidatePairProtocol(pair, byId);
         playbackDebugLog('[ICE] selected pair:', {
             local: label(local),
             remote: label(remote),
@@ -2870,8 +2921,7 @@ function createEdgeTransportRace(url, generation) {
 function observeTelemetryIce(pc, pair, byId) {
     const session = telemetrySession;
     if (!session || pair?.state !== 'succeeded') return;
-    const protocol = String(byId.get(pair.remoteCandidateId)?.protocol ||
-        byId.get(pair.localCandidateId)?.protocol || '').toLowerCase();
+    const protocol = candidatePairProtocol(pair, byId);
     if (!protocol || (session.ice?.pc === pc && session.ice.id === pair.id)) return;
     session.ice = { pc, id: pair.id };
     emitTelemetry('ice_transport', {
@@ -2887,6 +2937,33 @@ function shouldTryTcp(selected, threshold) {
         Number.isFinite(selected.rttMs) && selected.rttMs > threshold &&
         Number.isFinite(selected.incomingBps) &&
         selected.incomingBps >= TCP_FALLBACK_MIN_INCOMING_BPS;
+}
+
+function maybeSwitchLowLayerToTcp(pc, pair, byId, eligible) {
+    const { isAutoMode, currentTrackId, videoTrackIds, layerSettledAt } = abrEngine;
+    if (!eligible || reader.lowLayerTcpAttempted || !isAutoMode || videoTrackIds.length < 2 ||
+        currentTrackId !== videoTrackIds[0] || pair?.state !== 'succeeded' ||
+        candidatePairProtocol(pair, byId) !== 'udp') {
+        lowLayerUdpObservation = null;
+        return false;
+    }
+
+    const now = performance.now();
+    const observation = lowLayerUdpObservation;
+    if (observation?.pc !== pc || observation.trackId !== currentTrackId ||
+        observation.layerSettledAt !== layerSettledAt || observation.visibilityRevision !== playbackVisibilityRevision) {
+        lowLayerUdpObservation = {
+            pc, trackId: currentTrackId, layerSettledAt,
+            visibilityRevision: playbackVisibilityRevision, since: now,
+        };
+        return false;
+    }
+    if (now - observation.since < LOW_LAYER_TCP_RECONNECT_MS || !reader.restartWithTcp()) return false;
+
+    reader.lowLayerTcpAttempted = true;
+    lowLayerUdpObservation = null;
+    console.warn(`[ICE] Lowest video layer on UDP for ${Math.floor((now - observation.since) / 1000)}s; retrying over TCP`);
+    return true;
 }
 
 function retryStartupOverTcp(reader, selected) {
@@ -2972,6 +3049,7 @@ function resetSessionState() {
     negotiatedCodecs = { audio: null, video: null };
     hevcFallbackUsed = false;
     codecPathFallback = false;
+    lowLayerUdpObservation = null;
     lastStats = {
         videoBytes: 0, audioBytes: 0,
         videoPacketsLost: 0, audioPacketsLost: 0,
@@ -4105,6 +4183,7 @@ async function updateStats() {
     // it's the reader. activePlaybackPath covers both once media is flowing.
     const pc = playbackPeer();
     if (pc?.connectionState !== 'connected' && pc?.connectionState !== 'checking') {
+        lowLayerUdpObservation = null;
         if (heavyLagAudio) {
             heavyLagAudio.useLowest = true;
             heavyLagAudio.pauseSent = false;
@@ -4405,10 +4484,10 @@ async function updateStats() {
             reader && activePlaybackPath === reader &&
             reader.state === 'running' && reader.pc &&
             reader.pc.connectionState === 'connected';
-        if (edgeReaderConnected && isVideoActive && !reader.conf.transportTrial &&
+        const edgeTcpAvailable = edgeReaderConnected && !reader.conf.transportTrial &&
             !reader.forceTcp && reader.lastAnswerHasTcp === true &&
-            Number.isFinite(rttMs) && rttMs > MEDIA_RTT_TCP_RECONNECT_MS &&
-            reader.canSwitchTransport()) {
+            reader.canSwitchTransport();
+        if (edgeTcpAvailable && isVideoActive && rttMs > MEDIA_RTT_TCP_RECONNECT_MS) {
             mediaRttHighStreak++;
             if (mediaRttHighStreak >= MEDIA_RTT_TCP_CONFIRMATIONS) {
                 mediaRttHighStreak = 0;
@@ -4441,6 +4520,8 @@ async function updateStats() {
             activePlaybackPathName !== 'edge' ? 'non_edge_path' :
             !controlClient?.ws || controlClient.ws.readyState !== WebSocket.OPEN
                 ? 'control_disconnected' : 'evaluated';
+        if (maybeSwitchLowLayerToTcp(pc, pair, byId, edgeTcpAvailable &&
+            abrPhase === 'evaluated' && videoActiveForAbr && !video.paused && lastVideoPlaybackPeer === pc)) return;
         let downgradeReason = '';
         if (abrPhase === 'evaluated') {
             const abrDecision = abrEngine.update(abrSample);
@@ -5678,8 +5759,7 @@ class MediaMTXWebRTCReader {
     // otherwise UDP preference. A one-shot startup retry can still explicitly
     // select TCP when the current session supports it.
     this.forceTcp = (conf.transport || (conf.platform && readRememberedIceTransport(conf.url))) === 'tcp';
-    // Whether the last answer advertised a TCP candidate; the RTT fallback
-    // only switches when the edge actually offers TCP.
+    // Only try TCP when the last answer advertised a TCP candidate.
     this.lastAnswerHasTcp = false;
     // Bounded UDP<->TCP alternation: even when both transports keep failing,
     // stop switching after this many changes and keep retrying the last one.
@@ -5687,6 +5767,8 @@ class MediaMTXWebRTCReader {
     this.transportStableTimer = null;
     // A failed TCP path cannot re-trigger the one-shot startup fallback.
     this.tcpFallbackAttempted = false;
+    // A failed low-layer retry should not interrupt playback every two minutes.
+    this.lowLayerTcpAttempted = false;
     // The ICE-connected early check runs once per reader.
     this.tcpEarlyChecked = false;
     // Consecutive WHEP 404s; see STREAM_GONE_MAX_404.
@@ -6172,12 +6254,9 @@ class MediaMTXWebRTCReader {
     return this.transportSwitchCount < MAX_TRANSPORT_SWITCHES;
   }
 
-  // One-shot fallback: either the initial UDP pair measured a very high RTT,
-  // or a connected session's media RTT crossed the mid-session threshold.
   // Re-negotiate this same WHEP session over the edge's TCP listener. It
   // closes the current PC and reuses this reader, so a mid-session call is a
-  // brief reconnect of the existing player, not a second video open. The RTT
-  // threshold is checked by the caller; this method just performs the switch.
+  // brief reconnect of the existing player. The caller decides when to switch.
   // Returns false when the switch was not made (already TCP, no TCP on the
   // edge, or the bounded transport-switch budget is exhausted).
   restartWithTcp() {
@@ -8939,11 +9018,8 @@ __modules["/buffer-config.mjs"] = function (module, exports, __require) {
 const MIN_BUFFER_MS = 50;
 const MAX_BUFFER_MS = 1000;
 
-// The playout buffer applied when no ?bufferMs= override is given. There is no
-// longer a UI control for this - main.js always applies it (which pins the
-// browser's own jitter buffer to a fixed length, for every receiver, audio
-// included) unless a deployment overrides it via the query parameter.
-const DEFAULT_BUFFER_MS = 50;
+// Default browser jitter-buffer target for both audio and video receivers.
+const DEFAULT_BUFFER_MS = 200;
 
 // parseBufferMs reads the raw "bufferMs" query value and clamps it into the
 // supported [50, 1000] range. Missing/invalid input returns null rather than
@@ -8989,13 +9065,19 @@ function applyPlayoutBuffer(pc, bufferMs) {
     let usedLegacy = false;
     for (const receiver of pc.getReceivers()) {
         if (!receiver) continue;
-        if ('jitterBufferTarget' in receiver) {
-            receiver.jitterBufferTarget = clamped;
-            usedStandard = true;
-        } else if ('playoutDelayHint' in receiver) {
-            receiver.playoutDelayHint = bufferMsToPlayoutDelaySeconds(clamped);
-            usedLegacy = true;
-        }
+        try {
+            if ('jitterBufferTarget' in receiver) {
+                receiver.jitterBufferTarget = clamped;
+                usedStandard = true;
+                continue;
+            }
+        } catch { /* Try the legacy property if the browser rejects the target. */ }
+        try {
+            if ('playoutDelayHint' in receiver) {
+                receiver.playoutDelayHint = bufferMsToPlayoutDelaySeconds(clamped);
+                usedLegacy = true;
+            }
+        } catch { /* Leave this receiver on the browser's adaptive buffer. */ }
     }
     if (usedStandard) return 'jitterBufferTarget';
     if (usedLegacy) return 'playoutDelayHint';
@@ -9440,12 +9522,12 @@ class LagTracker {
     }
 
     // Called when playback resumes. Returns true when this stall was counted
-    // as a lag event (its duration exceeded the threshold).
+    // as a lag event (its duration reached the threshold).
     endStall(nowMs = Date.now()) {
         if (this.stalledSince === null) return false;
         const duration = nowMs - this.stalledSince;
         this.stalledSince = null;
-        if (duration <= this.thresholdMs) return false;
+        if (duration < this.thresholdMs) return false;
         this.count++;
         this.durationMs += duration;
         return true;

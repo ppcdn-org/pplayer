@@ -89,7 +89,7 @@ Page controls:
 | `p2p` | `0`/`false` forces edge-only |
 | `autoplay` | `0` disables autoplay |
 | `initialHeight` | Initial target height (for example `360`); also used by client ABR |
-| `bufferMs` | Local playout buffer; default `50` |
+| `bufferMs` | Local playout buffer target in milliseconds; default `200` |
 | `tcpFallbackRttMs` | RTT threshold to re-measure a cached platform route on the next play, or retry custom WHEP over TCP when capacity is known; default `300` |
 | `natProbe` | `0`/`false` disables the P2P NAT probe |
 | `natProbeGraceMs` | Time allowed to gather and submit a requested NAT probe (default `800`) |
@@ -143,6 +143,7 @@ Common `PPPlayer.create()` options:
 | `width` / `height` / `aspectRatio` / `fit` | Player layout |
 | `controls` | Set `false` to hide built-in controls |
 | `onTracksInfo` | Track/layer change callback |
+| `onPlaybackLag(whepUrl, durationMs)` | A playback stall of at least 2000 ms has ended or triggered recovery. `whepUrl` may be unavailable on P2P |
 | `onFrameTimestamp` | Decoded frame timestamp callback |
 | `onReady` | Initialization callback |
 | `natProbe` / `natProbeGraceMs` / `tokenCache` | SDK configuration overrides |
@@ -232,6 +233,7 @@ ABR decisions run entirely in the client using WebRTC receive statistics (loss, 
 - The last successful transport is remembered and preferred for the next connection. It is stored in
   `localStorage["pplayer.iceTransport.v1"]` with a **30-minute** TTL.
 - If media RTT exceeds 2 seconds (two consecutive 1Hz samples), the current WHEP session is renegotiated over TCP.
+- Auto playback on the lowest video layer over UDP for 120 continuous seconds in the foreground tries TCP once per edge reader when TCP is available.
 
 ### Background, audio, and visibility
 

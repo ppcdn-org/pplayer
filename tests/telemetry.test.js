@@ -47,9 +47,10 @@ test('decode diagnostics use interval counter deltas and mark unavailable metric
     assert.match(describe(report, null, 0), /dropped=- jitterOut=- jitterDelayMs=- decodeMsPerFrame=-/);
 });
 
-function fixture({ sendBeacon } = {}) {
+function fixture({ sendBeacon, stalledFor = 820 } = {}) {
     const requests = [];
     const tokens = [];
+    const playbackLag = [];
     const timers = new Map();
     let now = 100_000;
     let nextId = 0;
@@ -61,8 +62,11 @@ function fixture({ sendBeacon } = {}) {
     const vm = runInNewContext(`
         let playStartedAt = Date.now();
         let activePlaybackPathName = 'edge';
+        let videoFreezeSince = null;
+        const DEFAULT_LAG_THRESHOLD_MS = 2000;
         ${section('const TELEMETRY_BATCH_SIZE', 'function postPlaySession(')}
         ${section('function reportFirstPresentedFrame(', '// Marks firstFrameAt')}
+        ${section('function candidatePairProtocol(', '// Report startup evidence')}
         ${section('function observeTelemetryIce(', 'function shouldTryTcp(')}
         ${section('function endPlaybackStall(', "video.addEventListener('playing'")}
         ({
@@ -73,6 +77,8 @@ function fixture({ sendBeacon } = {}) {
         });
     `, {
         Date: Clock, TextEncoder, Blob, AbortController,
+        window: { pplayer: { onPlaybackLag: (_url, duration) => playbackLag.push(duration) } },
+        reader: null,
         navigator: { sendBeacon },
         fetch(url, options) {
             return new Promise(resolve => requests.push({ url, ...options, resolve }));
@@ -90,12 +96,12 @@ function fixture({ sendBeacon } = {}) {
             return Promise.resolve({ txTime: 'fresh-time', txSecret: 'fresh-token' });
         },
         lagTracker: {
-            stalledSince: now - 820,
+            stalledSince: now - stalledFor,
             endStall() { this.stalledSince = null; return false; },
         },
     });
     return {
-        ...vm, config, requests, tokens,
+        ...vm, config, requests, tokens, playbackLag,
         async respond(request, status, retryAfter = null) {
             request.resolve({ status, headers: new Headers(retryAfter ? { 'Retry-After': retryAfter } : {}) });
             await new Promise(setImmediate);
@@ -218,6 +224,16 @@ test('QoE events carry the presentation, per-stall duration and selected ICE pat
     assert.equal(events[3].properties.rttMs, 371);
 });
 
+test('the playback lag callback fires once at the inclusive 2000 ms threshold', () => {
+    const short = fixture({ stalledFor: 1999 });
+    short.endPlaybackStall();
+    assert.deepEqual(short.playbackLag, []);
+
+    const qualifying = fixture({ stalledFor: 2000 });
+    qualifying.endPlaybackStall();
+    qualifying.endPlaybackStall();
+    assert.deepEqual(qualifying.playbackLag, [2000]);
+});
 
 test('ABR emits the applied layer once and covers audio-only and video recovery', () => {
     const events = [];

@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=20261209-low-fps-recovery';
+import PPPlayer from './sdk/pplayer-sdk.js?v=1.0.62';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -456,6 +456,9 @@ try {
         },
         onFrameTimestamp() {
             setWsStatus(true);
+        },
+        onPlaybackLag(_whepUrl, durationMs) {
+            console.log(`[Lag] Playback stalled ${durationMs} ms`);
         },
     });
     // Defensive: a click on the video must never toggle play/pause.
