@@ -850,7 +850,7 @@ let fallbackHeavyLagP2P = null;
 // Playout buffer length: how much media the jitter buffer holds before
 // rendering, trading latency against resilience to jitter. Purely local -
 // nothing is negotiated with the server, and there is no UI control for it.
-// Defaults to 500 ms; a "bufferMs" query parameter can still
+// Defaults to 200 ms; a "bufferMs" query parameter can still
 // override it for testing.
 let bufferMs = parseBufferMs(new URLSearchParams(window.location.search).get('bufferMs')) ?? DEFAULT_BUFFER_MS;
 
@@ -1464,6 +1464,7 @@ function attachPlaybackMedia(stream) {
     } else if (video.srcObject !== stream) {
         video.srcObject = stream;
     }
+    window.WebRtcPresentation?.attach(video);
 }
 
 function playbackPeer() {
@@ -2185,16 +2186,32 @@ video.addEventListener('waiting', () => {
     }
 });
 
+function incrementPlaybackStallCount() {
+    lagTracker.playbackStallCount++;
+    const stallCount = statsContainer?.querySelector('[data-stall-count]');
+    if (stallCount) stallCount.textContent = lagTracker.playbackStallCount;
+}
+
+function trackLowFpsStall(avgFps) {
+    if (!Number.isFinite(avgFps)) return false;
+    const buffering = lagTracker.stalledSince !== null || videoFreezeSince !== null;
+    if (!lagTracker.observeLowFps(avgFps < FPS_LOW_THRESHOLD, buffering)) return false;
+    incrementPlaybackStallCount();
+    const rounded = avgFps.toFixed(2);
+    const displayFps = Number(rounded) < FPS_LOW_THRESHOLD ? rounded : avgFps;
+    console.log(`[Lag] Low FPS stall: avgFPS=${displayFps} threshold=${FPS_LOW_THRESHOLD} stallCount=${lagTracker.playbackStallCount}`);
+    return true;
+}
+
 function endPlaybackStall(now = Date.now()) {
     const waitingSince = lagTracker.stalledSince;
     const startedAt = Math.min(waitingSince ?? now, videoFreezeSince ?? now);
+    const countedByLowFps = lagTracker.lowFpsActive || lagTracker.stallOverlapsLowFps;
     videoFreezeSince = null;
     const duration = now - startedAt;
     lagTracker.endStall(now);
     if (duration >= DEFAULT_LAG_THRESHOLD_MS) {
-        lagTracker.playbackStallCount++;
-        const stallCount = statsContainer?.querySelector('[data-stall-count]');
-        if (stallCount) stallCount.textContent = lagTracker.playbackStallCount;
+        if (!countedByLowFps) incrementPlaybackStallCount();
         try {
             window.pplayer?.onPlaybackLag?.(reader?.conf.url, duration);
         } catch (error) {
@@ -4165,6 +4182,19 @@ function stopStream() {
     updateActionButtonsState();
 }
 
+function decoderStatus(report) {
+    const implementation = report.decoderImplementation || '';
+    // A fallback name can also contain the name of the original GPU decoder.
+    const activeName = implementation.split(/\s*\(fallback from:/i)[0];
+    let mode = 'unknown';
+    if (/FFmpeg|dav1d|libvpx|VpxVideoDecoder|OpenH264|libaom|AomVideoDecoder|libgav1/i.test(activeName)) {
+        mode = 'software';
+    } else if (/D3D11VideoDecoder|D3D12VideoDecoder|VaapiVideoDecoder|V4L2VideoDecoder|VideoToolboxVideoDecoder/i.test(activeName)) {
+        mode = 'hardware';
+    }
+    return `mode=${mode} implementation=${JSON.stringify(implementation || 'unavailable')} powerEfficient=${report.powerEfficientDecoder ?? 'unavailable'}`;
+}
+
 function decodeDiagnosticDetails(report, previous, decodedFrames) {
     const delta = (key) => {
         const difference = report?.[key] - previous?.[key];
@@ -4176,6 +4206,8 @@ function decodeDiagnosticDetails(report, previous, decodedFrames) {
     return ' dropped=' + (delta('framesDropped') ?? '-') +
         ' jitterOut=' + (emitted ?? '-') +
         ' jitterDelayMs=' + perFrameMs(delta('jitterBufferDelay'), emitted) +
+        ' jitterTargetMs=' + perFrameMs(delta('jitterBufferTargetDelay'), emitted) +
+        ' jitterMinMs=' + perFrameMs(delta('jitterBufferMinimumDelay'), emitted) +
         ' decodeMsPerFrame=' + perFrameMs(delta('totalDecodeTime'), decodedFrames) +
         ' decoder=' + (report?.decoderImplementation || '-') +
         ' powerEfficient=' + (report?.powerEfficientDecoder ?? '-');
@@ -4269,10 +4301,19 @@ async function updateStats() {
 
         const previousVideoReport = lastStats.videoDecodeReport;
         lastStats.videoDecodeReport = videoStats;
+        if (!sameVideoReport) lastStats.videoDecoderStatus = null;
         let frameSampleStatus = !videoStats ? 'no_report' : !sameVideoReport ? 'new_report' :
             !sameVisibilityInterval ? 'visibility_boundary' :
             lastStats.videoTrackId !== trackId ? 'layer_changed' : 'invalid_interval';
         if (videoStats) {
+            if (videoStats.framesDecoded > 0) {
+                const status = decoderStatus(videoStats);
+                if (status !== lastStats.videoDecoderStatus) {
+                    const codec = codecs.get(videoStats.codecId) || negotiatedCodecs.video || 'unknown';
+                    console.log(`[PP-Decoder] track=${trackId} codec=${codec} ${status}`);
+                    lastStats.videoDecoderStatus = status;
+                }
+            }
             videoKbps = ((videoStats.bytesReceived - lastStats.videoBytes) * 8 / deltaTime / 1000);
             fps = videoStats.framesPerSecond || 0;
             // Frame counters and elapsed time must come from the same RTP reports.
@@ -4371,8 +4412,6 @@ async function updateStats() {
             lastStats.audioPacketsReceived = audioStats.packetsReceived || 0;
         }
 
-        checkVideoFreeze(abrFps === 0 || pc.connectionState !== 'connected');
-
         // Auto audio-only has no video for StallWatchdog to watch. If Opus
         // also stops arriving, the whole session is stuck, not just the video
         // layer, so use the same full-restart recovery.
@@ -4420,6 +4459,8 @@ async function updateStats() {
         }
         const layerSwitchRendering = pendingLayerRender !== null;
         const videoActiveForAbr = isVideoActive && !layerSwitchRendering;
+        const lowFpsStallStarted = firstFrameDecoded && videoActiveForAbr && trackLowFpsStall(averageDecodedFps);
+        checkVideoFreeze(abrFps === 0 || pc.connectionState !== 'connected');
         // The stall watchdog only starts after the first video frame has been
         // decoded. The edge-primary model selects edge on WHEP connection,
         // before any frame arrives, so fps=0 during the cold-start window is
@@ -4565,10 +4606,11 @@ async function updateStats() {
         const severeDecodeSample = lowDecodeSample && abrFps <= diagnosticReference * 0.5;
         const shouldLogDecode = lowDecodeSample && !lastStats.lowDecodeLogged &&
             (severeDecodeSample || lastStats.lowDecodeStreak >= 2);
-        if (downgradeReason || shouldLogDecode) {
+        if (downgradeReason || shouldLogDecode || lowFpsStallStarted) {
             lastStats.lowDecodeLogged = lowDecodeSample;
+            const sampleReason = severeDecodeSample ? 'severe_low_fps' : 'sustained_low_fps';
             console.log(
-                '[PP-Decode] reason=' + (downgradeReason || (severeDecodeSample ? 'severe_low_fps' : 'sustained_low_fps')) +
+                '[PP-Decode] reason=' + (downgradeReason || (lowFpsStallStarted ? 'avg_fps_low' : sampleReason)) +
                 ' track=' + trackId + ' interval=' + f(videoSampleSeconds) + 's' +
                 ' received=' + (receivedFrames ?? '-') + ' decoded=' + (decodedFrames ?? '-') +
                 ' avgFps=' + f(averageDecodedFps) +
@@ -8979,7 +9021,7 @@ const MIN_BUFFER_MS = 50;
 const MAX_BUFFER_MS = 1000;
 
 // Default browser jitter-buffer target for both audio and video receivers.
-const DEFAULT_BUFFER_MS = 500;
+const DEFAULT_BUFFER_MS = 200;
 
 // parseBufferMs reads the raw "bufferMs" query value and clamps it into the
 // supported [50, 1000] range. Missing/invalid input returns null rather than
@@ -9479,9 +9521,17 @@ class LagTracker {
         if (this.stalledSince === null) this.stalledSince = nowMs;
     }
 
+    observeLowFps(isLow, buffering) {
+        const started = isLow && !this.lowFpsActive;
+        if (buffering && (this.lowFpsActive || isLow)) this.stallOverlapsLowFps = true;
+        this.lowFpsActive = isLow;
+        return started;
+    }
+
     // Called when playback resumes. Returns true when this stall was counted
     // as a lag event (its duration reached the threshold).
     endStall(nowMs = Date.now()) {
+        this.stallOverlapsLowFps = false;
         if (this.stalledSince === null) return false;
         const duration = nowMs - this.stalledSince;
         this.stalledSince = null;
@@ -9494,13 +9544,15 @@ class LagTracker {
     // Drop an in-progress stall without counting it (user pause/seek, teardown).
     cancelStall() {
         this.stalledSince = null;
+        this.lowFpsActive = false;
+        this.stallOverlapsLowFps = false;
     }
 
     reset() {
         this.count = 0;
         this.playbackStallCount = 0;
         this.durationMs = 0;
-        this.stalledSince = null;
+        this.cancelStall();
     }
 }
 

@@ -89,7 +89,7 @@ Page controls:
 | `p2p` | `0`/`false` forces edge-only |
 | `autoplay` | `0` disables autoplay |
 | `initialHeight` | Initial target height (for example `360`); also used by client ABR |
-| `bufferMs` | Local playout buffer target in milliseconds; default `500` |
+| `bufferMs` | Local playout buffer target in milliseconds; default `200` |
 | `tcpFallbackRttMs` | RTT threshold to re-measure a cached platform route on the next play, or retry custom WHEP over TCP when capacity is known; default `300` |
 | `natProbe` | `0`/`false` disables the P2P NAT probe |
 | `natProbeGraceMs` | Time allowed to gather and submit a requested NAT probe (default `800`) |

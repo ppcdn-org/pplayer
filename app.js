@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=1.0.64';
+import PPPlayer from './sdk/pplayer-sdk.js?v=1.0.71';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -249,6 +249,7 @@ async function play(options) {
         startSync();
     } catch (error) {
         playing = false;
+        window.WebRtcPresentation?.detach(player.video);
         setControlsEnabled(false);
         setWsStatus(false);
         setStatus(error.message, true);
@@ -335,6 +336,7 @@ async function exitPlayback() {
     stopSync();
     playing = false;
     playStartedAt = 0;
+    window.WebRtcPresentation?.detach(player.video);
     try {
         // Stop is a real stop, not a warm-session park: keeping the WHEP
         // session alive made the key look like a brief pause.
@@ -424,7 +426,8 @@ ui.record.addEventListener('click', async () => {
 });
 
 ui.fullscreen.addEventListener('click', () => {
-    player.fullscreen().catch((error) => setStatus(error.message, true));
+    (window.WebRtcPresentation?.fullscreen() || player.fullscreen())
+        .catch((error) => setStatus(error.message, true));
 });
 
 ui.stats.addEventListener('click', async () => {

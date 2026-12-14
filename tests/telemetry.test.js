@@ -43,8 +43,8 @@ test('decode diagnostics use interval counter deltas and mark unavailable metric
     const report = { framesDropped: 14, jitterBufferEmittedCount: 50, jitterBufferDelay: 2.5,
         totalDecodeTime: 0.26, decoderImplementation: 'test-decoder', powerEfficientDecoder: false };
     assert.equal(describe(report, previous, 10),
-        ' dropped=4 jitterOut=20 jitterDelayMs=50.0 decodeMsPerFrame=6.0 decoder=test-decoder powerEfficient=false');
-    assert.match(describe(report, null, 0), /dropped=- jitterOut=- jitterDelayMs=- decodeMsPerFrame=-/);
+        ' dropped=4 jitterOut=20 jitterDelayMs=50.0 jitterTargetMs=- jitterMinMs=- decodeMsPerFrame=6.0 decoder=test-decoder powerEfficient=false');
+    assert.match(describe(report, null, 0), /dropped=- jitterOut=- jitterDelayMs=- jitterTargetMs=- jitterMinMs=- decodeMsPerFrame=-/);
 });
 
 function fixture({ sendBeacon, stalledFor = 820 } = {}) {
@@ -70,7 +70,7 @@ function fixture({ sendBeacon, stalledFor = 820 } = {}) {
         ${section('function reportFirstPresentedFrame(', '// Marks firstFrameAt')}
         ${section('function candidatePairProtocol(', '// Report startup evidence')}
         ${section('function observeTelemetryIce(', 'function shouldTryTcp(')}
-        ${section('function endPlaybackStall(', "video.addEventListener('playing'")}
+        ${section('function incrementPlaybackStallCount(', "video.addEventListener('playing'")}
         ({
             begin(config, id) { telemetrySession = openTelemetrySession(config, id); },
             end(beacon = false) { flushTelemetry({ all: true, beacon }); telemetrySession = null; },

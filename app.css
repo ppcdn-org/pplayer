@@ -95,3 +95,14 @@ button:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; anima
 #video-container { flex: 1; position: relative; background: #000; min-height: 0; }
 #player { position: absolute; inset: 0; display: flex; overflow: auto; }
 #player > .pplayer-sdk-root { flex: none; margin: auto; }
+
+.pplayer-sdk-root > .webrtc-presentation {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+    pointer-events: none;
+}
