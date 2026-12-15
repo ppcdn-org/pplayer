@@ -353,8 +353,8 @@ async function connectReader(onTiming, discovery = {}) {
         RTCSessionDescription: class { constructor(value) { Object.assign(this, value); } },
         readRememberedIceTransport: () => 'udp',
         rememberIceTransport() {},
-        sdpHasTcp: () => false,
-        sdpCandidateCounts: () => ({ udp: 1, tcp: 0 }),
+        sdpHasTcp: () => (discovery.candidates?.tcp ?? 0) > 0,
+        sdpCandidateCounts: () => discovery.candidates ?? { udp: 1, tcp: 0 },
         preferUdpSdp: value => value,
         tcpOnlySdp: value => value,
         TRANSPORT_STABLE_RESET_MS: 15_000,
@@ -394,7 +394,7 @@ test('a trial ICE handshake timeout invokes rollback before scheduling the next 
     const { reader, timers } = await connectReader(undefined, { config: {
         platform: true,
         onTransportFailure() { rolledBack++; return true; },
-    } });
+    }, candidates: { udp: 1, tcp: 1 } });
     reader.lastAnswerHasTcp = true;
     reader.pendingLayerAfterTransportSwitch = { trial: { from: 2, target: 1 } };
     assert.equal(reader.restartWithTransport('tcp', 1080), true);
@@ -406,6 +406,37 @@ test('a trial ICE handshake timeout invokes rollback before scheduling the next 
     timeout.callback();
     assert.equal(rolledBack, 1);
     assert.equal(reader.state, 'restarting');
+});
+
+test('a failed platform peer retries with the layer protocol and retires its old control session', async () => {
+    for (const transport of ['tcp', 'udp']) {
+        const ended = [];
+        const { reader, timers } = await connectReader(undefined, {
+            config: { platform: true, transport, layerIcePreference: transport, onSessionEnd: id => ended.push(id) },
+            candidates: { tcp: 1, udp: 1 },
+        });
+        const pc = reader.pc;
+        pc.connectionState = 'failed';
+        pc.onconnectionstatechange();
+        assert.equal(reader.forceTcp, transport === 'tcp');
+        assert.equal(reader.state, 'restarting');
+        assert.deepEqual(ended, ['test']);
+        [...timers.values()].find(timer => timer.delay === 2000).callback();
+        await new Promise(setImmediate);
+        assert.equal(reader.forceTcp, transport === 'tcp');
+        assert.notEqual(reader.pc, pc);
+        pc.onconnectionstatechange();
+        assert.equal(reader.state, 'running');
+    }
+});
+
+test('a mismatched SDP answer does not silently substitute the other protocol', async () => {
+    for (const transport of ['tcp', 'udp']) {
+        await assert.rejects(connectReader(undefined, {
+            config: { platform: true, transport, layerIcePreference: transport },
+            candidates: { tcp: Number(transport === 'udp'), udp: Number(transport === 'tcp') },
+        }), new RegExp(`did not advertise ${transport.toUpperCase()} ICE`));
+    }
 });
 
 test('platform WHEP skips OPTIONS and uses only fixed STUN on every codec path', async () => {

@@ -47,6 +47,33 @@ test('decode diagnostics use interval counter deltas and mark unavailable metric
     assert.match(describe(report, null, 0), /dropped=- jitterOut=- jitterDelayMs=- jitterTargetMs=- jitterMinMs=- decodeMsPerFrame=-/);
 });
 
+test('Connection stats show the selected ICE pair protocol, not another succeeded pair', () => {
+    const render = runInNewContext(`
+        ${section('function selectedCandidatePairOf(', '// Report startup evidence')}
+        ${section('function renderStatGroup(', 'let videoPaused')}
+        (stats) => {
+            const { pair, byId } = selectedCandidatePairOf(stats);
+            ${section('const iceProtocol = pair?.state', '// --- Compute live metrics ---')}
+            const activePlaybackPathName = 'edge';
+            const activeEdgeNodeName = 'test';
+            ${section("let html = renderStatGroup('Connection'", 'const displayW =')}
+            return html;
+        };
+    `);
+    const records = [
+        { id: 'transport', type: 'transport', selectedCandidatePairId: 'tcp-pair' },
+        { id: 'tcp-pair', type: 'candidate-pair', state: 'succeeded', remoteCandidateId: 'tcp-candidate' },
+        { id: 'udp-pair', type: 'candidate-pair', state: 'succeeded', remoteCandidateId: 'udp-candidate' },
+        { id: 'tcp-candidate', protocol: 'tcp' },
+        { id: 'udp-candidate', protocol: 'udp' },
+    ];
+    assert.match(render(records), /ICE-connection:<\/span><span class="stat-val">TCP/);
+    records[0].selectedCandidatePairId = 'udp-pair';
+    assert.match(render(records), /ICE-connection:<\/span><span class="stat-val">UDP/);
+    records[2].state = 'in-progress';
+    assert.match(render(records), /ICE-connection:<\/span><span class="stat-val">N\/A/);
+});
+
 function fixture({ sendBeacon, stalledFor = 820 } = {}) {
     const requests = [];
     const tokens = [];

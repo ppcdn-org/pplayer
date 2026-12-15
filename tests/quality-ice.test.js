@@ -18,7 +18,7 @@ function transportPolicy(search = '', storage = new Map()) {
     return runInNewContext(`
         ${heightConstant}
         ${readSection('function requestedInitialHeight(', '// Picks the codec from local decode capability')}
-        ({ iceTransportForQuality, resolveSessionIceTransport, qualityHeight, withInitialHeight, rememberedAutoHeight });
+        ({ iceTransportForQuality, resolveSessionIceTransport, qualityHeight, withInitialHeight, rememberedAutoHeight, withPlatformStartupHeight });
     `, {
         URL, URLSearchParams,
         console: { log() {}, warn() {} },
@@ -41,11 +41,11 @@ test('the requested layer height selects the ICE transport', () => {
     }
 });
 
-test('play resolves the transport from an explicit option, the pinned layer or initialHeight', () => {
+test('play binds ICE to the pinned layer or initialHeight, ignoring conflicting overrides', () => {
     assert.equal(transportPolicy().resolveSessionIceTransport({ quality: '720p' }), 'tcp');
     assert.equal(transportPolicy().resolveSessionIceTransport({ quality: '480p' }), 'udp');
-    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'udp', quality: '1080p' }), 'udp');
-    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'tcp', quality: '360p' }), 'tcp');
+    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'udp', quality: '1080p' }), 'tcp');
+    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'tcp', quality: '360p' }), 'udp');
     assert.equal(transportPolicy().resolveSessionIceTransport({}), 'tcp');
     assert.equal(transportPolicy().resolveSessionIceTransport({ quality: 'auto' }), 'tcp');
 
@@ -88,7 +88,11 @@ function switchPolicy() {
     const reader = {
         conf: { platform: true },
         pc: { connectionState: 'connected' },
-        restartWithTransport(transport, height) { attempts.push([transport, height]); return true; },
+        restartWithTransport(transport, height) {
+            this.layerIcePreference = transport;
+            attempts.push([transport, height]);
+            return true;
+        },
     };
     const sandbox = {
         abrEngine,
@@ -98,7 +102,7 @@ function switchPolicy() {
         console: { warn() {} },
     };
     const context = runInNewContext(`
-        ${readSection('function iceTransportForLayerHeight(', '// An explicit iceTransport wins')}
+        ${readSection('function iceTransportForLayerHeight(', 'function iceTransportForQuality(')}
         ${readSection('function trackShortSide(', 'function retryStartupOverTcp(')}
         applyQualityIceTransport;
     `, sandbox);
@@ -115,12 +119,31 @@ test('crossing the 720p boundary changes transport in either direction', () => {
     assert.deepEqual(attempts, [['tcp', 720], ['udp', 360], ['tcp', 720]]);
 });
 
-test('a failed preference is not retried within the same band', () => {
+test('platform Auto starts between 720p and 1080p without capping manual quality', () => {
+    const url = 'https://edge.example/app/main/whep?txTime=1';
+    const policy = transportPolicy();
+    const height = (p, target = url, quality = 'auto') => {
+        const startup = p.withPlatformStartupHeight(target, quality);
+        assert.equal(new URL(startup).searchParams.get('txTime'), '1');
+        return Number(new URL(startup).searchParams.get('initialHeight'));
+    };
+    assert.equal(height(policy), 720);
+    for (const [remembered, expected] of [[360, 720], [900, 900], [1440, 1080]]) {
+        policy.rememberedAutoHeight(url, remembered);
+        assert.equal(height(policy), expected);
+    }
+    assert.equal(height(transportPolicy('?initialHeight=1440')), 1080);
+    assert.equal(height(transportPolicy('?initialHeight=1440'), `${url}&initialHeight=360`), 720);
+    assert.equal(height(policy, url, '360p'), 360);
+    assert.equal(height(policy, url, '1440p'), 1440);
+});
+
+test('a layer within the current transport band does not renegotiate', () => {
     const { pick, attempts, reader } = switchPolicy();
-    reader.restartWithTransport = (...args) => { attempts.push(args); return false; };
+    reader.layerIcePreference = 'tcp';
     assert.equal(pick(7), false);
     assert.equal(pick(8), false);
-    assert.deepEqual(attempts, [['tcp', 720]]);
+    assert.deepEqual(attempts, []);
 });
 
 test('transport trials and unconnected peers are left alone', () => {
@@ -150,4 +173,31 @@ test('audio-only moves from TCP to UDP and shares UDP with low video', () => {
     assert.equal(pick(1), true);
     assert.equal(pick(3), false);
     assert.deepEqual(attempts, [['tcp', 720], ['udp', 360]]);
+});
+
+test('an Edge switch to 360p restarts over UDP without a client downgrade request', () => {
+    const { pick, attempts, reader } = switchPolicy();
+    reader.layerIcePreference = 'tcp';
+    const abrEngine = {
+        currentTrackId: 7,
+        trackRegistry: { 3: { type: 'video', width: 640, height: 360 } },
+        notifyLayerSwitched(id) { this.currentTrackId = id; },
+        upgradeTrial: null, upgradeBackoffUntil: 0, upgradeBackoffMs: 90000,
+    };
+    const onSwitch = runInNewContext(`
+        let previousTrackType = 'video';
+        const callbacks = {
+            ${readSection('onLayerSwitched: (id) => {', '// Pause video on audio-only to save bandwidth')}
+            },
+        };
+        callbacks.onLayerSwitched;
+    `, {
+        console: { log() {} }, abrEngine, reader, heavyLagAudio: null, videoPaused: false,
+        applyQualityIceTransport: pick, completeAbrTelemetry() {}, ABR_REASON_AUTO_BANDWIDTH: 'auto_bandwidth',
+    });
+    onSwitch(3);
+    assert.deepEqual(attempts, [['udp', 360]]);
+    assert.equal(reader.pendingLayerAfterTransportSwitch.trackId, 3);
+    onSwitch(3);
+    assert.equal(attempts.length, 1);
 });

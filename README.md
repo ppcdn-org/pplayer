@@ -157,7 +157,6 @@ Common `PPPlayer.create()` options:
   url: 'https://.../whep',
   ppcenter, p2p, txTime, txSecret,
   quality: 'auto' | trackId | '1080p',
-  iceTransport: 'tcp' | 'udp'   // optional first-session override
 }
 ```
 
@@ -214,7 +213,7 @@ The publishing page uses a JWT from the console and never uses appSecret in the 
 
 Auto ABR evaluates real playback on the active WebRTC connection about once a second. It uses decoded FPS, freezes, jitter-buffer output and RTT. TCP also checks whether buffer delay keeps growing; UDP also checks RTP loss. Download tests and receiver bandwidth estimates do not drive quality decisions.
 
-- Start at the last healthy auto layer for this stream, or 720p by default. Allow about four seconds for samples to settle after startup and a connection or layer change.
+- On platform WHEP, Auto requests the last healthy layer for this stream, clamped to 720p–1080p, or 720p by default. Explicit Auto startup height hints use the same range. Available source layers and server quality limits still apply. This does not cap manual picks or in-session ABR. Allow about four seconds for samples to settle after startup and a connection or layer change.
 - About three continuous seconds of corroborated FPS below 24, no decoded output or freezing drops one rung. A freeze lasting over five seconds can skip to the lowest video layer (360p on the standard ladder); another heavy freeze there moves to audio only.
 - After 25 healthy seconds, try one higher rung. Confirm after about 15 seconds of actual playback. If negotiation fails, the new layer never renders, or playback is still unhealthy, roll back to the previous rung. Consecutive failed trials wait 90 seconds, 3 minutes and then 10 minutes before retrying.
 - `RTT (media) > 800ms` blocks upgrades and latches for 5 seconds; an active upgrade trial rolls back on high RTT.
@@ -225,10 +224,9 @@ Auto ABR evaluates real playback on the active WebRTC connection about once a se
 ### ICE / transport
 
 - Platform WHEP starts with the protocol selected for the requested video layer (Auto defaults to 720p). Custom WHEP keeps its existing discovery and fallback.
-- If the preferred protocol is unavailable or cannot connect, the client can use the other protocol.
-- Failure-driven ICE fallback is capped at two transport changes per attempt sequence; a stable connection resets the budget. Intentional quality changes use the ABR timing rules instead.
-- 720p and above use TCP first; lower video and audio-only use UDP first. `iceTransport: 'tcp' | 'udp'` remains an explicit startup override.
+- On platform WHEP, 720p and above use TCP; lower video and audio-only use UDP. A failure retries the same protocol for the same layer, even if the edge offers the other protocol. Custom WHEP retains its existing fallback and retry budget.
 - Automatic ABR switches apply the transport policy too, renegotiating the current WHEP session when the target rung crosses the 720p boundary. The pending layer switch is replayed after the replacement session reports its tracks.
+- A control WebSocket failure does not restart media. Control retries with capped exponential backoff until a fresh track snapshot arrives, the WHEP session is replaced, or playback stops.
 
 ### Background, audio, and visibility
 

@@ -2558,12 +2558,8 @@ function rememberedAutoHeight(url, height) {
     }
 }
 
-// An explicit iceTransport wins; otherwise the pinned layer label (the page
-// passes the ppcdn quality <option> text through play()) or the initialHeight
-// override picks the transport. Auto starts with the default 720p rung.
+// Platform transport is bound to the requested layer, including on reconnect.
 function resolveSessionIceTransport(opts, url) {
-    const explicit = String(opts?.iceTransport || '').trim().toLowerCase();
-    if (explicit === 'tcp' || explicit === 'udp') return explicit;
     const fromQuality = iceTransportForQuality(opts?.quality);
     if (fromQuality) return fromQuality;
     let height = 0;
@@ -2593,6 +2589,15 @@ function withInitialHeight(url, preferredHeight = 0) {
     } catch (e) {
         return url;
     }
+}
+
+function withPlatformStartupHeight(url, quality) {
+    const manualHeight = qualityHeight(quality);
+    if (manualHeight) return withInitialHeight(url, manualHeight);
+
+    const requestedHeight = requestedInitialHeight(new URL(url).searchParams) ||
+        requestedInitialHeight(new URLSearchParams(window.location.search)) || rememberedAutoHeight(url) || 720;
+    return withInitialHeight(url, Math.max(720, Math.min(1080, requestedHeight)));
 }
 
 // Picks the codec from local decode capability (codec-capability.mjs) and
@@ -2647,10 +2652,7 @@ async function handleEdgeAuthRejected(generation, err, platform) {
 // Custom WHEP and cached edges keep the single-reader path.
 function negotiateAndConnect(generation, url, codecType, platform) {
     edgeTransportRace?.cancel();
-    url = withInitialHeight(url, platform ? qualityHeight(sdkLastPlayOptions?.quality) : 0);
-    if (platform && !new URL(url).searchParams.has('initialHeight')) {
-        url = withInitialHeight(url, rememberedAutoHeight(url) || 720);
-    }
+    url = platform ? withPlatformStartupHeight(url, sdkLastPlayOptions?.quality) : withInitialHeight(url);
     updatePlaybackCodecStatus(codecType);
     const trace = startupTrace;
     const rememberedTransport = platform && readRememberedIceTransport(url);
@@ -2696,6 +2698,22 @@ function negotiateAndConnect(generation, url, codecType, platform) {
             transportTrial: race ? transport : null,
             comparedTransports: Boolean(race),
             rememberTransport: platform && !race,
+            onSessionEnd: (sessionId) => {
+                if (isActive() && sessionId && controlClient?.sessionId === sessionId) {
+                    if (leg.layerIcePreference === 'udp' && !leg.pendingLayerAfterTransportSwitch &&
+                        videoPaused && abrEngine.currentTrackId === abrEngine.audioTrackId && abrEngine.audioTrackId !== null) {
+                        leg.pendingLayerAfterTransportSwitch = {
+                            trackId: abrEngine.audioTrackId, reason: abrEngine.audioOnlyAuto ? ABR_REASON_AUTO_BANDWIDTH : 'manual_user',
+                            trial: null, backoffUntil: abrEngine.upgradeBackoffUntil, backoffMs: abrEngine.upgradeBackoffMs,
+                        };
+                    }
+                    controlClient.close();
+                    controlClient = null;
+                    layerSelect.disabled = true;
+                    wsStatusDot.classList.remove('ws-connected');
+                    wsStatusDot.classList.add('ws-disconnected');
+                }
+            },
             onTransportFailure: () => {
                 if (!isActive() || !abrEngine.isAutoMode || document.hidden || streamParked ||
                     (videoPaused && !abrEngine.audioOnlyAuto)) return false;
@@ -3061,7 +3079,6 @@ function applyQualityIceTransport(trackId) {
     const transport = track.type === 'audio' ? 'udp' : iceTransportForLayerHeight(height);
     // Do not retry a failed preference on every switch within the same band.
     if (!transport || reader.layerIcePreference === transport) return false;
-    reader.layerIcePreference = transport;
     return reader.restartWithTransport(transport, height);
 }
 
@@ -3793,13 +3810,9 @@ function startRacedPlayback(decision, generation, playConfig) {
 }
 
 function initControlClient(whepUrl, sessionId) {
-    // A P2P trial that reverts re-selects the same, never-stopped edge leg, so
-    // onSelected calls this again with the session it is already connected to.
-    // Tearing that control channel down and redialing it drops the layer list
-    // and resets ABR for no reason; keep the live one instead - unless it gave
-    // up on a stale session, in which case a confirmed onConnected for the same
-    // id deserves a fresh attempt.
-    if (controlClient && controlClient.sessionId === sessionId && !controlClient.gaveUp) return;
+    // The client owns reconnects for this WHEP session, including when a P2P
+    // trial re-selects the same edge leg.
+    if (controlClient?.sessionId === sessionId) return;
     // Destroy previous client to stop stale reconnects (and, when the WHEP
     // reader reconnected with a new session id, make sure the old session's
     // control retry loop is gone before dialing the new one).
@@ -3830,19 +3843,6 @@ function initControlClient(whepUrl, sessionId) {
             wsStatusDot.classList.remove('ws-connected');
             wsStatusDot.classList.add('ws-disconnected');
             layerSelect.disabled = true;
-        },
-        // The control channel used its one reconnect on a session_id mmx no
-        // longer knows (typically an edge restart). Stop dialing the dead id
-        // and let the WHEP reader re-negotiate on its own: when its onConnected
-        // fires with a changed session id, initControlClient is called again
-        // with that new id. We must NOT force a re-negotiation here - if WHEP
-        // is still healthy and only /ws/control is failing, forcing a new
-        // session every time the handshake fails would reconnect video forever.
-        onReconnectExhausted: () => {
-            wsStatusDot.classList.remove('ws-connected');
-            wsStatusDot.classList.add('ws-disconnected');
-            layerSelect.disabled = true;
-            console.warn('[WS] Control channel lost its session; waiting for WHEP to re-negotiate with a new session_id');
         },
         onTracksInfo: (tracks, activeId) => {
             startupMark('control-tracks-ready', '', trace, 'control-ws-start');
@@ -3903,9 +3903,15 @@ function initControlClient(whepUrl, sessionId) {
             }
             // The edge can start on a different rung than requested (for
             // example on a stream whose highest layer is 360p).
-            if (!transportSwitch && !videoPaused && !sdkLastPlayOptions?.iceTransport &&
+            if (!transportSwitch && !videoPaused &&
                 abrEngine.pendingTrackId === null && applyQualityIceTransport(activeId)) {
                 initialHeightApplied = true;
+            } else if (reader?.conf.platform && activePlaybackPath === reader &&
+                abrEngine.pendingTrackId === null && !videoPaused) {
+                const height = trackShortSide(abrEngine.trackRegistry[activeId]);
+                if (iceTransportForLayerHeight(height) === reader.layerIcePreference) {
+                    reader.conf.url = withInitialHeight(reader.conf.url, height);
+                }
             }
             if (typeof window !== 'undefined' && typeof window.pplayer?.onTracksInfo === 'function') {
                 try { window.pplayer.onTracksInfo(tracks, activeId); } catch (e) {
@@ -3960,6 +3966,18 @@ function initControlClient(whepUrl, sessionId) {
             previousTrackType = currentTrack ? currentTrack.type : null;
             abrEngine.notifyLayerSwitched(id);
             completeAbrTelemetry(id);
+
+            // An Edge-imposed layer change bypasses switchMediaTrack().
+            // Bind ICE to the layer the server actually applied as well.
+            if (isNowVideo && !videoPaused && applyQualityIceTransport(id)) {
+                if (abrEngine.upgradeTrial?.rejected) abrEngine.backOffUpgrade(performance.now());
+                reader.pendingLayerAfterTransportSwitch = {
+                    trackId: id, reason: ABR_REASON_AUTO_BANDWIDTH, decision: null,
+                    trial: abrEngine.upgradeTrial, backoffUntil: abrEngine.upgradeBackoffUntil,
+                    backoffMs: abrEngine.upgradeBackoffMs,
+                };
+                return;
+            }
             
             // Pause video on audio-only to save bandwidth
             if (id === abrEngine.audioTrackId) {
@@ -3968,6 +3986,11 @@ function initControlClient(whepUrl, sessionId) {
                 restoreLayerRenderBuffer();
                 pauseVideoForAudioOnly();
             } else if (isNowVideo) {
+                const height = trackShortSide(currentTrack);
+                if (reader?.conf.platform && activePlaybackPath === reader &&
+                    iceTransportForLayerHeight(height) === reader.layerIcePreference) {
+                    reader.conf.url = withInitialHeight(reader.conf.url, height);
+                }
                 // Measure how long the media switch itself takes, and nudge the
                 // jitter buffer so the new keyframe is not stuck behind the old
                 // layer's late frames.
@@ -4380,6 +4403,7 @@ async function updateStats() {
 
         const { pair, byId } = selectedCandidatePairOf(stats);
         networkStats = pair;
+        const iceProtocol = pair?.state === 'succeeded' ? candidatePairProtocol(pair, byId) : null;
 
         // --- Compute live metrics ---
         let videoKbps = 0;
@@ -4676,7 +4700,7 @@ async function updateStats() {
             candidatePairId: networkStats?.id ?? null,
             isVideoActive,
             layerSwitchRendering,
-            protocol: networkStats ? candidatePairProtocol(networkStats, byId) : null,
+            protocol: iceProtocol,
             jitterOutputFps: Number.isFinite(emittedDelta) && emittedDelta >= 0 ? emittedDelta / videoSampleSeconds : null,
             jitterDelayMs: emittedDelta > 0 && delayDelta >= 0 ? delayDelta * 1000 / emittedDelta : null,
             frozen,
@@ -4687,7 +4711,7 @@ async function updateStats() {
         const abrPhase = !sameVisibilityInterval ? 'visibility_boundary' :
             document.hidden ? 'page_hidden' :
             activePlaybackPathName !== 'edge' ? 'non_edge_path' :
-            !controlClient?.ws || controlClient.ws.readyState !== WebSocket.OPEN
+            !controlClient?.ready || controlClient.ws?.readyState !== WebSocket.OPEN
                 ? 'control_disconnected' : 'evaluated';
         let downgradeReason = '';
         if (abrPhase === 'evaluated') {
@@ -4766,6 +4790,7 @@ async function updateStats() {
         let html = renderStatGroup('Connection', {
             'Type': activePlaybackPathName === 'p2p' ? 'p2p' : 'edge-node',
             'edge-node-name': activePlaybackPathName === 'p2p' ? null : activeEdgeNodeName,
+            'ICE-connection': iceProtocol === 'tcp' || iceProtocol === 'udp' ? iceProtocol.toUpperCase() : null,
         });
 
         const displayW = videoStats && (video.videoWidth || videoStats.frameWidth);
@@ -4918,7 +4943,6 @@ function warmPlayKey(opts) {
         streamName: String(opts.streamName || '').trim(),
         codec: normalizeCodecName(opts.codec),
         qualityHeight: qualityHeight(opts.quality),
-        iceTransport: String(opts.iceTransport || '').trim().toLowerCase(),
         p2p: opts.p2p !== undefined ? opts.p2p !== false : preferP2P(),
     });
 }
@@ -5521,22 +5545,11 @@ function jitteredDelay(baseMs) {
   return baseMs + Math.random() * baseMs;
 }
 
-// A control WebSocket can only attach to a live WHEP session: mmx resolves
-// session_id server-side (404 "session not found" once the session is gone -
-// edge restart, publisher offline, or the WHEP peer connection closed). The
-// browser does not expose that HTTP status to WebSocket callers, so a stale
-// session_id and a transient network blip both look like a failed handshake
-// followed by onclose 1006. Distinguish them by counting consecutive attempts
-// that never reached onopen, and allow the old session_id at most ONE
-// reconnect:
-//   - a session that was open before: the first failed reconnect ends it;
-//   - the initial dial itself: one retry before ending it.
-// When the budget is spent the client stops. The WHEP reader re-negotiates on
-// its own if the session died; its onConnected then carries the (possibly new)
-// session_id and a fresh control client attaches with it. A healthy WHEP whose
-// control channel alone is failing is left alone, not forced into a new session.
-const CONTROL_WS_FAILURES_AFTER_OPEN = 1;
-const CONTROL_WS_INITIAL_MAX_FAILURES = 2;
+const CONTROL_WS_RETRY_BASE_MS = 1000;
+const CONTROL_WS_RETRY_MAX_MS = 15000;
+const CONTROL_WS_HANDSHAKE_MS = 15000;
+const CONTROL_WS_PING_MS = 10000;
+const CONTROL_WS_IDLE_MS = 45000;
 
 // ==========================================
 // 1. MMX Control Client (WebSocket Protocol)
@@ -5548,35 +5561,22 @@ class MMXControlClient {
         this.ws = null;
         this.pingInterval = null;
         this.tracks = [];
-        
-        // [Added] Reconnect state
-        this.isIntentionalClose = false; // whether the user closed it intentionally
+        this.ready = false;
+        this.isIntentionalClose = false;
         this.reconnectTimer = null;
-        this.reconnectDelay = 3000; // 3-second reconnect delay
-
-        // A reconnect attempt that never reaches onopen is a failed handshake.
-        // failedConnects counts consecutive such attempts; openedOnce records
-        // that this client attached to a real session at least once, which
-        // tightens the retry budget to a single reconnect (see the constants
-        // above). gaveUp latches once the budget is spent so initControlClient
-        // can decide whether a later onConnected for the same session should
-        // retry from scratch.
-        this.attemptOpened = false;
-        this.failedConnects = 0;
-        this.openedOnce = false;
-        this.gaveUp = false;
+        this.handshakeTimer = null;
+        this.reconnectDelay = CONTROL_WS_RETRY_BASE_MS;
+        this.lastMessageAt = 0;
 
         // 1. Parse the WHEP URL to extract host, protocol, and path
         let pathName = '';
         let wsHost = '';
         let wsProtocol = 'ws:';
-        let wsPort = '80';
 
         try {
             const urlObj = new URL(whepUrl);
             wsHost = urlObj.host;
             wsProtocol = urlObj.protocol === 'https:' ? 'wss:' : 'ws:';
-            wsPort = urlObj.port || (urlObj.protocol === 'https:' ? '443' : '80');
 
             const parts = urlObj.pathname.split('/');
             const whepIndex = parts.indexOf('whep');
@@ -5594,8 +5594,7 @@ class MMXControlClient {
         }
 
         // 2. Build the WebSocket URL (reusing the WHEP HTTP port)
-        const cleanHost = wsHost.split(':')[0];
-        this.wsUrl = `${wsProtocol}//${cleanHost}:${wsPort}/ws/control?session_id=${sessionId}&path=${encodeURIComponent(pathName)}`;
+        this.wsUrl = `${wsProtocol}//${wsHost}/ws/control?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(pathName)}`;
 
         playbackDebugLog(`[WS] Path: ${pathName}, URL: ${this.wsUrl}`);
         
@@ -5603,76 +5602,50 @@ class MMXControlClient {
     }
 
     connect() {
-        // Clear any previous reconnect timer
-        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        if (this.isIntentionalClose || this.ws) return;
+        this.reconnectTimer = null;
 
         playbackDebugLog(`[WS] Connecting...`);
-        this.attemptOpened = false;
-        this.ws = new WebSocket(this.wsUrl);
+        const ws = this.ws = new WebSocket(this.wsUrl);
+        this.handshakeTimer = setTimeout(() => {
+            if (this.ws === ws && !this.ready) ws.close();
+        }, CONTROL_WS_HANDSHAKE_MS);
 
-        this.ws.onopen = () => {
+        ws.onopen = () => {
+            if (this.ws !== ws) return;
             playbackDebugLog('[WS] Connected');
-            // Connected; reset the intentional-close flag
-            this.isIntentionalClose = false;
-            this.attemptOpened = true;
-            this.openedOnce = true;
-            this.failedConnects = 0;
-            
-            if (this.callbacks.onConnected) this.callbacks.onConnected();
-            this.startHeartbeat(); 
+            this.lastMessageAt = Date.now();
+            this.startHeartbeat();
         };
 
-        this.ws.onmessage = (event) => {
+        ws.onmessage = (event) => {
+            if (this.ws !== ws) return;
             try {
                 const msg = JSON.parse(event.data);
+                this.lastMessageAt = Date.now();
                 this.handleMessage(msg);
             } catch (e) {
                 console.error('[WS] Processing error:', e);
             }
         };
 
-        this.ws.onclose = (e) => {
+        ws.onclose = (e) => {
+            if (this.ws !== ws) return;
+            this.ws = null;
+            this.ready = false;
+            clearTimeout(this.handshakeTimer);
             playbackDebugLog(`[WS] Closed (Code: ${e.code}, Reason: ${e.reason})`);
             this.stopHeartbeat();
-            
-            if (this.callbacks.onDisconnected) this.callbacks.onDisconnected();
-
-            // [Core fix] Auto-reconnect with jitter so a mass edge outage does not make every client retry in lockstep
-            if (!this.isIntentionalClose) {
-                // A handshake that never opened means the session_id itself is
-                // likely gone. The old session_id gets at most one reconnect:
-                // if this client had attached before, a single failed retry
-                // ends it; the initial dial gets one retry. Either way, once
-                // that budget is spent we stop dialing the dead id and wait for
-                // the WHEP reader's own re-negotiation to supply a new one.
-                if (!this.attemptOpened) {
-                    this.failedConnects++;
-                    const limit = this.openedOnce
-                        ? CONTROL_WS_FAILURES_AFTER_OPEN
-                        : CONTROL_WS_INITIAL_MAX_FAILURES;
-                    if (this.failedConnects >= limit) {
-                        this.gaveUp = true;
-                        console.warn(
-                            `[WS] Control handshake failed ${this.failedConnects} times in a row ` +
-                            `(session ${this.sessionId} is likely gone); waiting for WHEP to re-negotiate`);
-                        if (this.callbacks.onReconnectExhausted) this.callbacks.onReconnectExhausted();
-                        return;
-                    }
-                } else {
-                    this.failedConnects = 0;
-                }
-
-                const delay = jitteredDelay(this.reconnectDelay);
-                console.warn(`[WS] Connection lost unexpectedly. Retrying in ${Math.round(delay)}ms...`);
-                this.reconnectTimer = setTimeout(() => {
-                    this.connect();
-                }, delay);
-            }
+            this.callbacks.onDisconnected?.();
+            if (this.isIntentionalClose) return;
+            const delay = jitteredDelay(this.reconnectDelay);
+            this.reconnectDelay = Math.min(this.reconnectDelay * 2, CONTROL_WS_RETRY_MAX_MS);
+            console.warn(`[WS] Control disconnected; retrying in ${Math.round(delay)}ms`);
+            this.reconnectTimer = setTimeout(() => this.connect(), delay);
         };
 
-        this.ws.onerror = (err) => {
-            // onerror is usually followed by onclose; reconnect logic lives in onclose
-            console.error('[WS] Connection Error', err);
+        ws.onerror = () => {
+            if (this.ws === ws) ws.close();
         };
     }
 
@@ -5696,6 +5669,12 @@ class MMXControlClient {
                 }
 
                 this.tracks = tracks;
+                if (!this.ready) {
+                    this.ready = true;
+                    clearTimeout(this.handshakeTimer);
+                    this.reconnectDelay = CONTROL_WS_RETRY_BASE_MS;
+                    this.callbacks.onConnected?.();
+                }
                 if (this.callbacks.onTracksInfo) {
                     this.callbacks.onTracksInfo(tracks, activeId);
                 }
@@ -5838,9 +5817,10 @@ class MMXControlClient {
         this.stopHeartbeat();
         this.pingInterval = setInterval(() => {
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-                this.ws.send(JSON.stringify({ type: 'PING' }));
+                if (Date.now() - this.lastMessageAt >= CONTROL_WS_IDLE_MS) this.ws.close();
+                else this.ws.send(JSON.stringify({ type: 'PING' }));
             }
-        }, 30000);
+        }, CONTROL_WS_PING_MS);
     }
 
     stopHeartbeat() {
@@ -5855,11 +5835,14 @@ class MMXControlClient {
         this.isIntentionalClose = true;
         
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        clearTimeout(this.handshakeTimer);
+        this.ready = false;
         this.stopHeartbeat();
         
         if (this.ws) {
-            this.ws.close();
+            const ws = this.ws;
             this.ws = null;
+            ws.close();
         }
     }
 }
@@ -6030,6 +6013,8 @@ class MediaMTXWebRTCReader {
         this.conf.onTransportFailure?.();
       if (rolledBack) {
         console.warn('[ICE] upgrade transport failed; reconnecting on the previous layer');
+      } else if (this.layerIcePreference) {
+        this.forceTcp = this.layerIcePreference === 'tcp';
       } else if (this.forceTcp) {
         if (this.canSwitchTransport()) {
           this.transportSwitchCount++;
@@ -6049,6 +6034,7 @@ class MediaMTXWebRTCReader {
         }
       }
       this.state = 'restarting';
+      this.conf.onSessionEnd?.(this.sessionId);
       const staleSessionUrl = this.sessionUrl;
       if (this.pc !== null) {
         this.pc.close();
@@ -6267,7 +6253,10 @@ class MediaMTXWebRTCReader {
       const state = this.pc ? this.pc.iceGatheringState : '';
       this.#timing('gathering-' + state, '', state === 'complete' ? 'gathering-gathering' : '');
     };
-    this.pc.onconnectionstatechange = () => this.#onConnectionState();
+    const pc = this.pc;
+    pc.onconnectionstatechange = () => {
+      if (this.pc === pc) this.#onConnectionState();
+    };
     this.pc.ontrack = (evt) => this.#onTrack(evt);
 
     this.#timing('offer-start');
@@ -6374,6 +6363,11 @@ class MediaMTXWebRTCReader {
     this.lastAnswerHasTcp = tcp > 0;
     this.lastAnswerHasUdp = udp > 0;
 
+    if ((this.layerIcePreference === 'tcp' && !this.lastAnswerHasTcp) ||
+        (this.layerIcePreference === 'udp' && !this.lastAnswerHasUdp)) {
+      throw new Error(`Edge did not advertise ${this.layerIcePreference.toUpperCase()} ICE for this layer`);
+    }
+
     let sdp;
     if (this.forceTcp) {
       sdp = tcpOnlySdp(original, 'ICE');
@@ -6409,8 +6403,10 @@ class MediaMTXWebRTCReader {
 
   restartWithTransport(transport, height = 0) {
     const tcp = transport === 'tcp';
-    if (this.state !== 'running' || this.forceTcp === tcp ||
-        !(tcp ? this.lastAnswerHasTcp : this.lastAnswerHasUdp)) return false;
+    if (this.state !== 'running' || (!height && this.layerIcePreference)) return false;
+    if (height) this.layerIcePreference = transport;
+    if (this.forceTcp === tcp) return false;
+    if (!height && !(tcp ? this.lastAnswerHasTcp : this.lastAnswerHasUdp)) return false;
     if (!height && !this.canSwitchTransport()) {
       console.warn('[ICE] transport switch limit reached; keeping the current transport');
       return false;
@@ -6432,6 +6428,7 @@ class MediaMTXWebRTCReader {
     }
     console.warn(`[ICE] re-negotiating this WHEP session over ${transport.toUpperCase()}`);
     this.state = 'restarting';
+    this.conf.onSessionEnd?.(this.sessionId);
     const staleSessionUrl = this.sessionUrl;
     if (this.pc !== null) {
       this.pc.close();
