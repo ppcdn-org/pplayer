@@ -212,31 +212,23 @@ The publishing page uses a JWT from the console and never uses appSecret in the 
 
 ### ABR
 
-ABR decisions run entirely in the client using WebRTC receive statistics (loss, FPS, RTT, arrival FPS, optional receiver capacity). The server only executes `SELECT_LAYER`.
+Auto ABR evaluates real playback on the active WebRTC connection about once a second. It uses decoded FPS, freezes, jitter-buffer output and RTT. TCP also checks whether buffer delay keeps growing; UDP also checks RTP loss. Download tests and receiver bandwidth estimates do not drive quality decisions.
 
-- About 15 seconds of warmup; a settle period follows each layer switch.
-- Upgrades go one layer at a time with a trial period and backoff; repeated failures back off exponentially.
-- A downgrade can drop two rungs at once (for example 1440→720, 1080→360).
-- If the lowest video layer is still unhealthy, the player switches to `audio only`; it retries video after audio recovers.
-- A hard decode stall (receiving data but `fps=0`) counts as bad media instead of waiting forever.
-- A switch waits for the target resolution to actually render; this transition is not mistaken for a stall. The wait is capped at 30 seconds.
+- Start at the last healthy auto layer for this stream, or 720p by default. Allow about four seconds for samples to settle after startup and a connection or layer change.
+- About three continuous seconds of corroborated FPS below 24, no decoded output or freezing drops one rung. A freeze lasting over five seconds can skip to the lowest video layer (360p on the standard ladder); another heavy freeze there moves to audio only.
+- After 25 healthy seconds, try one higher rung. Confirm after about 15 seconds of actual playback. If negotiation fails, the new layer never renders, or playback is still unhealthy, roll back to the previous rung. Consecutive failed trials wait 90 seconds, 3 minutes and then 10 minutes before retrying.
 - `RTT (media) > 800ms` blocks upgrades and latches for 5 seconds; an active upgrade trial rolls back on high RTT.
 - A manual layer selection always wins over automatic ABR (the low-battery 720p cap still applies).
 - On low battery (`navigator.getBattery()`, not charging, level ≤20%), the maximum layer is capped at **720p**. A higher current layer is downgraded; the cap is removed when charging or when the level recovers. Video is not paused just because of low battery.
-- A long video freeze (about 5 seconds) enters audio-only fallback. Hidden-tab time is not counted as a video stall.
+- Manual selection, pauses and hidden tabs do not contribute to auto decisions. Audio-only reached by Auto can try video recovery after healthy audio.
 
 ### ICE / transport
 
-- On an uncached platform edge, UDP and TCP ICE are measured in parallel for up to 2.5 seconds. UDP can start immediately; before its first frame, connected TCP may take over if its ICE RTT is at least 100 ms and 30% lower, or if UDP cannot connect. The unused WHEP session is closed.
-- The choice is cached per edge origin for 30 minutes, across streams and codec paths. Failed routes or elevated cached RTT invalidate that preference. Custom WHEP keeps its single-session discovery and fallback.
-- If UDP cannot connect, the client tries the edge's TCP. If TCP cannot connect, it falls back to UDP.
-- To avoid a loop, transport switching is capped at **2 switches**. A connection that stays up for 15 seconds resets the budget.
-- The last successful transport is remembered and preferred for the next connection. It is stored in
-  `localStorage["pplayer.iceTransport.v1"]` with a **30-minute** TTL.
-- If media RTT exceeds 2 seconds (two consecutive 1Hz samples), the current WHEP session is renegotiated over TCP.
-- Auto playback on the lowest video layer over UDP for 120 continuous seconds in the foreground tries TCP once per edge reader when TCP is available.
-- A requested starting layer picks the transport: 720p and above (including 1080p and 1440p) connect over TCP, 360p and audio-only over UDP. `iceTransport: 'tcp' | 'udp'` overrides it, and auto playback keeps the parallel UDP/TCP race because the layer is only known after the WHEP session exists.
-- When playback settles on a 720p-or-above layer over UDP for 10 continuous seconds in the foreground, the current session is renegotiated over TCP once per reader. Picking such a layer by hand does it immediately; switching down to a lower layer takes effect on the next session.
+- Platform WHEP starts with the protocol selected for the requested video layer (Auto defaults to 720p). Custom WHEP keeps its existing discovery and fallback.
+- If the preferred protocol is unavailable or cannot connect, the client can use the other protocol.
+- Failure-driven ICE fallback is capped at two transport changes per attempt sequence; a stable connection resets the budget. Intentional quality changes use the ABR timing rules instead.
+- 720p and above use TCP first; lower video and audio-only use UDP first. `iceTransport: 'tcp' | 'udp'` remains an explicit startup override.
+- Automatic ABR switches apply the transport policy too, renegotiating the current WHEP session when the target rung crosses the 720p boundary. The pending layer switch is replayed after the replacement session reports its tracks.
 
 ### Background, audio, and visibility
 

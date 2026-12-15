@@ -342,6 +342,8 @@ class FakePeerConnection {
 
 async function connectReader(onTiming, discovery = {}) {
     const requests = [];
+    const timers = new Map();
+    let nextTimer = 0;
     let now = 0;
     const headers = [];
     const Reader = runInNewContext(stunCode + '\n' + readerCode + '\nMediaMTXWebRTCReader;', {
@@ -352,12 +354,14 @@ async function connectReader(onTiming, discovery = {}) {
         readRememberedIceTransport: () => 'udp',
         rememberIceTransport() {},
         sdpHasTcp: () => false,
+        sdpCandidateCounts: () => ({ udp: 1, tcp: 0 }),
         preferUdpSdp: value => value,
+        tcpOnlySdp: value => value,
         TRANSPORT_STABLE_RESET_MS: 15_000,
         MAX_TRANSPORT_SWITCHES: 2,
         jitteredDelay: value => value,
-        clearTimeout() {},
-        window: { setTimeout: () => 1 },
+        clearTimeout: id => timers.delete(id),
+        window: { setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; } },
         console: { log() {}, warn() {}, error() {} }, playbackDebugLog() {},
         fetch: async (url, options) => {
             requests.push(options.method);
@@ -382,8 +386,27 @@ async function connectReader(onTiming, discovery = {}) {
         });
         return reader;
     }
-    return { reader: await connect(), requests, headers, connect, advance: milliseconds => { now += milliseconds; } };
+    return { reader: await connect(), requests, headers, connect, timers, advance: milliseconds => { now += milliseconds; } };
 }
+
+test('a trial ICE handshake timeout invokes rollback before scheduling the next attempt', async () => {
+    let rolledBack = 0;
+    const { reader, timers } = await connectReader(undefined, { config: {
+        platform: true,
+        onTransportFailure() { rolledBack++; return true; },
+    } });
+    reader.lastAnswerHasTcp = true;
+    reader.pendingLayerAfterTransportSwitch = { trial: { from: 2, target: 1 } };
+    assert.equal(reader.restartWithTransport('tcp', 1080), true);
+    const start = [...timers.values()].find(timer => timer.delay === 0);
+    start.callback();
+    await new Promise(setImmediate);
+    const timeout = [...timers.values()].find(timer => timer.delay === 8000);
+    assert.ok(timeout);
+    timeout.callback();
+    assert.equal(rolledBack, 1);
+    assert.equal(reader.state, 'restarting');
+});
 
 test('platform WHEP skips OPTIONS and uses only fixed STUN on every codec path', async () => {
     const { reader, connect, requests } = await connectReader(undefined, { config: { platform: true } });

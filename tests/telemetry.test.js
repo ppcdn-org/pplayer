@@ -256,6 +256,7 @@ test('ABR emits the applied layer once and covers audio-only and video recovery'
         abrEngine, previousTrackType: 'video', videoPaused: false,
         lastVideoTrackId: 3, playSessionId: 'session', pendingLayerRender: null,
         ABR_REASON_AUTO_BANDWIDTH: 'auto_bandwidth',
+        activePlaybackPathName: 'edge', applyQualityIceTransport: () => false,
         controlClient: { selectLayer: id => selected.push(id), setMediaState() {} },
         captureAudioOnlyCover() {}, hideAudioOnlyCover() {}, restoreLayerRenderBuffer() {},
         leaveHeavyLagAudio() {}, resumeVideoFromAudioOnly() {},
