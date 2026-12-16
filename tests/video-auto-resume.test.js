@@ -20,6 +20,7 @@ function fixture() {
     let rejectPlay = null;
     let startStreamCalls = 0;
     let peerState = 'connected';
+    let overlay = null;
     const timers = new Map();
     const listeners = new Map();
 
@@ -47,9 +48,32 @@ function fixture() {
             return Promise.resolve();
         },
         addEventListener(type, callback) { add(video, type, callback); },
+        parentElement: {
+            appendChild(element) { overlay = element; },
+        },
     };
     const document = {
         hidden: false,
+        createElement(tag) {
+            const element = {
+                tagName: tag.toUpperCase(),
+                style: {},
+                hidden: false,
+                textContent: '',
+                className: '',
+                onclick: null,
+                addEventListener(type, callback) {
+                    if (type === 'click') element.onclick = callback;
+                },
+                click() {
+                    element.onclick?.({
+                        preventDefault() {},
+                        stopPropagation() {},
+                    });
+                },
+            };
+            return element;
+        },
         addEventListener(type, callback) { add(document, type, callback); },
     };
     const window = { addEventListener(type, callback) { add(window, type, callback); } };
@@ -94,6 +118,7 @@ function fixture() {
         video, document, window, sandbox, ...helpers,
         get playCalls() { return playCalls; },
         get startStreamCalls() { return startStreamCalls; },
+        get overlay() { return overlay; },
         get timers() { return timers; },
         rejectNext(name) { rejectPlay = name; },
         allowPlay() { rejectPlay = null; },
@@ -212,6 +237,34 @@ test('a pause triggered by a tap on native video controls stays paused', async (
     f.emitVideo('pause');
     await settle();
     assert.equal(f.playCalls, 1);
+});
+
+test('a NotAllowedError shows a tap-to-play overlay whose click resumes playback', async () => {
+    const f = fixture();
+    f.rejectNext('NotAllowedError');
+    f.video.paused = true;
+    f.emitVideo('pause');
+    await settle();
+    assert.ok(f.overlay);
+    assert.equal(f.overlay.hidden, false);
+    assert.equal(f.overlay.textContent, 'Tap to play');
+    f.allowPlay();
+    f.overlay.click();
+    await settle();
+    assert.equal(f.video.paused, false);
+    assert.equal(f.overlay.hidden, true);
+});
+
+test('a tap on a video without native controls does not suppress auto-resume', async () => {
+    const f = fixture();
+    f.video.controls = false;
+    f.video.paused = false;
+    f.emitVideo('pointerdown');
+    f.video.paused = true;
+    f.emitVideo('pause');
+    await settle();
+    assert.equal(f.playCalls, 1);
+    assert.equal(f.video.paused, false);
 });
 
 test('visible resume with fresh decoded frames does not restart the session', () => {

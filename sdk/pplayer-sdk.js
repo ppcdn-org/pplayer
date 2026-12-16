@@ -2292,7 +2292,6 @@ function showToast(text) {
 const AUTO_RESUME_RETRY_DELAYS_MS = [300, 1000, 2500, 5000];
 const AUTO_RESUME_INTENT_GUARD_MS = 1200;
 const AUTO_RESUME_VIDEO_GESTURE_MS = 700;
-const AUTO_RESUME_GESTURE_THROTTLE_MS = 300;
 const LIFECYCLE_RECOVERY_GRACE_MS = 2500;
 let autoResumeTimer = null;
 let autoResumeAttempts = 0;
@@ -2300,15 +2299,48 @@ let autoResumePending = false;
 let autoResumeSuppressedUntil = 0;
 let autoResumeUserPaused = false;
 let autoResumeLastVideoGestureAt = 0;
-let autoResumeLastGestureAttemptAt = 0;
+let autoResumeBlocked = false;
+let blockedOverlay = null;
 let lifecycleProbeTimer = null;
 let lifecycleProbeToken = 0;
 let lastDecodedVideoAt = 0;
+
+function setPlaybackBlocked(blocked) {
+    if (autoResumeBlocked === blocked) return;
+    autoResumeBlocked = blocked;
+    if (!video) return;
+    if (blocked) {
+        if (!blockedOverlay && typeof document.createElement === 'function' &&
+            video.parentElement && document.createElement) {
+            const overlay = document.createElement('button');
+            overlay.type = 'button';
+            overlay.className = 'pplayer-tap-to-play';
+            overlay.textContent = 'Tap to play';
+            overlay.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;' +
+                'display:flex;align-items:center;justify-content:center;padding:0;border:0;' +
+                'background:rgba(0,0,0,.45);color:#fff;font:600 18px/1.2 sans-serif;' +
+                'z-index:1;cursor:pointer;';
+            overlay.addEventListener('click', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                autoResumePending = true;
+                autoResumeAttempts = 0;
+                attemptAutoResume(true);
+            });
+            video.parentElement.appendChild(overlay);
+            blockedOverlay = overlay;
+        }
+        if (blockedOverlay) blockedOverlay.hidden = false;
+    } else if (blockedOverlay) {
+        blockedOverlay.hidden = true;
+    }
+}
 
 function markIntentionalVideoPause() {
     autoResumeSuppressedUntil = Date.now() + AUTO_RESUME_INTENT_GUARD_MS;
     cancelAutoResume();
     cancelLifecycleProbe();
+    setPlaybackBlocked(false);
 }
 
 function pauseVideoIntentionally() {
@@ -2378,6 +2410,12 @@ function attemptAutoResume(fromGesture = false) {
         if (!shouldAutoResumePlayback()) return;
         autoResumePending = true;
         const reason = err && err.name ? err.name : String(err);
+        if (reason === 'NotAllowedError') {
+            if (!autoResumeBlocked) {
+                console.log('[Video] Autoplay blocked by browser policy; waiting for a tap');
+            }
+            setPlaybackBlocked(true);
+        }
         const delay = AUTO_RESUME_RETRY_DELAYS_MS[attempt - 1];
         if (delay !== undefined) {
             console.warn(`[Video] Automatic resume attempt ${attempt} blocked (${reason}); retrying in ${delay}ms`);
@@ -2393,7 +2431,8 @@ function handleUnexpectedVideoPause() {
     if (!video || !video.srcObject || document.hidden || streamParked) return;
     if (videoPaused || heavyLagAudio || autoResumeUserPaused || isAudioOnlyPlayback()) return;
     if (Date.now() < autoResumeSuppressedUntil) return;
-    if (autoResumeLastVideoGestureAt &&
+    const hasNativeControls = typeof video.controls === 'boolean' ? video.controls : true;
+    if (hasNativeControls && autoResumeLastVideoGestureAt &&
         Date.now() - autoResumeLastVideoGestureAt < AUTO_RESUME_VIDEO_GESTURE_MS) {
         autoResumeUserPaused = true;
         cancelAutoResume();
@@ -2463,11 +2502,10 @@ function ensurePlaybackNotPaused() {
 
 function onAutoResumeGesture(event) {
     if (!autoResumePending || !video || !video.paused || document.hidden) return;
-    if (Date.now() - autoResumeLastGestureAttemptAt < AUTO_RESUME_GESTURE_THROTTLE_MS) return;
+    if (event && event.type === 'keydown' && event.repeat) return;
     if (event && event.target && typeof event.target.closest === 'function' &&
         event.target.closest('button, input, select, textarea, a, option, [role="button"]')) return;
     if (!shouldAutoResumePlayback()) return;
-    autoResumeLastGestureAttemptAt = Date.now();
     autoResumeAttempts = 0;
     attemptAutoResume(true);
 }
@@ -2481,6 +2519,7 @@ if (video) {
         autoResumeUserPaused = false;
         autoResumeSuppressedUntil = 0;
         cancelAutoResume();
+        setPlaybackBlocked(false);
     };
     video.addEventListener('play', onPlaybackStarted);
     video.addEventListener('playing', onPlaybackStarted);
@@ -4454,6 +4493,7 @@ function updateLayerSelectUI(tracks, activeId) {
 
 function stopStream() {
     cancelLifecycleProbe();
+    setPlaybackBlocked(false);
     lastDecodedVideoAt = 0;
     stopStartupMediaStats(startupTrace);
     if (firstFrameCallbackId !== null) video.cancelVideoFrameCallback?.(firstFrameCallbackId);
