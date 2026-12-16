@@ -2293,6 +2293,7 @@ const AUTO_RESUME_RETRY_DELAYS_MS = [300, 1000, 2500, 5000];
 const AUTO_RESUME_INTENT_GUARD_MS = 1200;
 const AUTO_RESUME_VIDEO_GESTURE_MS = 700;
 const AUTO_RESUME_GESTURE_THROTTLE_MS = 300;
+const LIFECYCLE_RECOVERY_GRACE_MS = 2500;
 let autoResumeTimer = null;
 let autoResumeAttempts = 0;
 let autoResumePending = false;
@@ -2300,10 +2301,14 @@ let autoResumeSuppressedUntil = 0;
 let autoResumeUserPaused = false;
 let autoResumeLastVideoGestureAt = 0;
 let autoResumeLastGestureAttemptAt = 0;
+let lifecycleProbeTimer = null;
+let lifecycleProbeToken = 0;
+let lastDecodedVideoAt = 0;
 
 function markIntentionalVideoPause() {
     autoResumeSuppressedUntil = Date.now() + AUTO_RESUME_INTENT_GUARD_MS;
     cancelAutoResume();
+    cancelLifecycleProbe();
 }
 
 function pauseVideoIntentionally() {
@@ -2325,12 +2330,16 @@ function isAudioOnlyPlayback() {
         abrEngine.currentTrackId === abrEngine.audioTrackId);
 }
 
-function shouldAutoResumePlayback() {
+function canResumeVisiblePlayback() {
     if (!video || !video.srcObject || document.hidden || streamParked) return false;
     if (videoPaused || heavyLagAudio || autoResumeUserPaused || isAudioOnlyPlayback()) return false;
     if (Date.now() < autoResumeSuppressedUntil) return false;
     if (!(reader || playbackRace || activePlaybackPath || currentMediaStream)) return false;
-    return video.paused === true;
+    return true;
+}
+
+function shouldAutoResumePlayback() {
+    return canResumeVisiblePlayback() && video.paused === true;
 }
 
 function scheduleAutoResume(delay) {
@@ -2403,6 +2412,47 @@ function tryResumeAfterLifecycle() {
     attemptAutoResume();
 }
 
+function cancelLifecycleProbe() {
+    lifecycleProbeToken++;
+    if (lifecycleProbeTimer !== null) {
+        clearTimeout(lifecycleProbeTimer);
+        lifecycleProbeTimer = null;
+    }
+}
+
+// iOS WebKit (Safari and Chrome) can leave a backgrounded WebRTC session
+// frozen after returning: the element is no longer paused, the peer may be
+// disconnected/closed, and no decoded frame ever arrives again. On return,
+// require fresh decoded-frame progress within a short grace period and fall
+// back to the same full restart the watchdog/Stop+Start uses when it never
+// arrives. A healthy background return keeps playing and is left untouched.
+function scheduleLifecycleRecovery() {
+    if (document.hidden || !canResumeVisiblePlayback()) return;
+    if (video.paused) tryResumeAfterLifecycle();
+    cancelLifecycleProbe();
+    const token = lifecycleProbeToken;
+    const startedAt = Date.now();
+    lifecycleProbeTimer = setTimeout(() => {
+        lifecycleProbeTimer = null;
+        if (token !== lifecycleProbeToken || document.hidden ||
+            !canResumeVisiblePlayback()) return;
+        // A play() that is still blocked awaiting a gesture is not a dead
+        // transport; let the auto-resume path wait for the next touch.
+        if (video.paused) return;
+        const pc = typeof playbackPeer === 'function' ? playbackPeer() : null;
+        const pcState = pc?.connectionState;
+        const pcDead = !pc || pcState === 'failed' ||
+            pcState === 'closed' || pcState === 'disconnected';
+        const decodedSinceVisible = lastDecodedVideoAt > startedAt;
+        if (pcDead || !decodedSinceVisible) {
+            console.warn(`[Lifecycle] Playback did not recover after returning ` +
+                `(connection=${pcState || 'none'}, decoded=${decodedSinceVisible}); restarting stream`);
+            showToast('Reconnecting...');
+            startStream(lastStartManual);
+        }
+    }, LIFECYCLE_RECOVERY_GRACE_MS);
+}
+
 function ensurePlaybackNotPaused() {
     if (autoResumePending || autoResumeTimer !== null) return;
     if (!shouldAutoResumePlayback()) return;
@@ -2437,10 +2487,17 @@ if (video) {
     ['touchend', 'click', 'keydown'].forEach((name) => {
         document.addEventListener(name, onAutoResumeGesture, true);
     });
-    document.addEventListener('visibilitychange', tryResumeAfterLifecycle);
+    const onLifecycleVisible = () => {
+        if (document.hidden) {
+            cancelLifecycleProbe();
+            return;
+        }
+        scheduleLifecycleRecovery();
+    };
+    document.addEventListener('visibilitychange', onLifecycleVisible);
     if (typeof window !== 'undefined' && window.addEventListener) {
-        window.addEventListener('pageshow', tryResumeAfterLifecycle);
-        window.addEventListener('focus', tryResumeAfterLifecycle);
+        window.addEventListener('pageshow', onLifecycleVisible);
+        window.addEventListener('focus', onLifecycleVisible);
     }
 }
 
@@ -3303,6 +3360,7 @@ function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) 
 function resetSessionState() {
     previousTrackType = null;
     currentMediaStream = null;
+    lastDecodedVideoAt = 0;
     firstFrameDecoded = false;
     firstFrameCallbackArmed = false;
     if (firstFrameCallbackId !== null) video.cancelVideoFrameCallback?.(firstFrameCallbackId);
@@ -4406,6 +4464,8 @@ function updateLayerSelectUI(tracks, activeId) {
 }
 
 function stopStream() {
+    cancelLifecycleProbe();
+    lastDecodedVideoAt = 0;
     stopStartupMediaStats(startupTrace);
     if (firstFrameCallbackId !== null) video.cancelVideoFrameCallback?.(firstFrameCallbackId);
     firstFrameCallbackId = null;
@@ -4508,6 +4568,7 @@ function decodeDiagnosticDetails(report, previous, decodedFrames) {
 async function updateStats() {
     // In raced mode the winning leg owns the PeerConnection; in direct mode
     // it's the reader. activePlaybackPath covers both once media is flowing.
+    ensurePlaybackNotPaused();
     const pc = playbackPeer();
     if (pc?.connectionState !== 'connected' && pc?.connectionState !== 'checking') {
         if (heavyLagAudio) {
@@ -4519,8 +4580,6 @@ async function updateStats() {
         checkVideoFreeze(true, autoAbrHandlesStalls());
         return;
     }
-
-    ensurePlaybackNotPaused();
     try {
         if (heavyLagAudio) {
             if (currentMediaStream) attachPlaybackMedia(currentMediaStream);
@@ -4630,6 +4689,13 @@ async function updateStats() {
                     if (fps > 0) abrFps = fps;
                 }
             }
+            const decodedAdvanced = Number.isFinite(videoStats.framesDecoded) &&
+                videoStats.framesDecoded > 0 &&
+                (lastStats.videoPC !== pc ||
+                 lastStats.videoReportId !== videoStats.id ||
+                 !Number.isFinite(lastStats.videoFramesDecoded) ||
+                 videoStats.framesDecoded > lastStats.videoFramesDecoded);
+            if (decodedAdvanced) lastDecodedVideoAt = Date.now();
             lastStats.videoTimestamp = videoStats.timestamp;
             lastStats.videoTrackId = trackId;
             lastStats.videoReportId = videoStats.id;

@@ -10,7 +10,62 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="format-detection" content="telephone=no">
     <title>pplayer</title>
-    <link rel="stylesheet" href="app.css?v=1.0.76">
+    <script>
+    (function () {
+        var MAX_ENTRIES = 1000;
+        var MAX_LINE = 2000;
+        var entries = [];
+        function formatValue(value) {
+            if (typeof value === 'string') return value;
+            if (value instanceof Error) return value.stack || (value.name + ': ' + value.message);
+            if (typeof value === 'object' && value !== null) {
+                try {
+                    var seen = new WeakSet();
+                    return JSON.stringify(value, function (key, item) {
+                        if (typeof item === 'object' && item !== null) {
+                            if (seen.has(item)) return '[Circular]';
+                            seen.add(item);
+                        }
+                        if (typeof item === 'function') return '[Function]';
+                        return item;
+                    });
+                } catch (error) {
+                    return String(value);
+                }
+            }
+            return String(value);
+        }
+        function record(level, args) {
+            try {
+                var text = Array.prototype.map.call(args, formatValue).join(' ');
+                if (text.length > MAX_LINE) text = text.slice(0, MAX_LINE) + '…';
+                entries.push(new Date().toISOString() + ' [' + level + '] ' + text);
+                if (entries.length > MAX_ENTRIES) entries.shift();
+            } catch (error) { /* never break console */ }
+        }
+        ['log', 'info', 'warn', 'error', 'debug'].forEach(function (method) {
+            var original = console[method];
+            if (typeof original !== 'function') return;
+            console[method] = function () {
+                record(method.toUpperCase(), arguments);
+                return original.apply(console, arguments);
+            };
+        });
+        window.addEventListener('error', function (event) {
+            record('ERROR', ['window.error', event.message,
+                (event.filename || '') + ':' + (event.lineno || 0) + ':' + (event.colno || 0), event.error]);
+        });
+        window.addEventListener('unhandledrejection', function (event) {
+            record('ERROR', ['unhandledrejection', event.reason]);
+        });
+        window.__PP_DEBUG_LOGS__ = {
+            dump: function () { return entries.join('\n'); },
+            clear: function () { entries.length = 0; },
+            count: function () { return entries.length; }
+        };
+    })();
+    </script>
+    <link rel="stylesheet" href="app.css?v=1.0.77">
 </head>
 <body>
 
@@ -48,6 +103,7 @@
         <button id="appSnapshotBtn" title="Snapshot" aria-label="Snapshot" disabled>&#x1F4F7;</button>
         <button id="appRecordBtn" title="Record 60s (WebM)" aria-label="Record 60s (WebM)" disabled>&#x23FA;</button>
         <button id="appStatsBtn" title="Show / hide statistics" aria-label="Show / hide statistics" disabled>&#x1F4CA;</button>
+        <button id="appDebugUploadBtn" title="Upload console log" aria-label="Upload console log">&#x1F4E4;</button>
         <button id="appFullscreenBtn" class="push-right" title="Fullscreen" aria-label="Fullscreen" disabled>&#x26F6;</button>
     </div>
 </div>
@@ -59,7 +115,7 @@
 </div>
 
 <script src="./sdk/webrtc-presentation.js?v=1.0.2"></script>
-    <script type="module" src="app.js?v=1.0.76"></script>
+    <script type="module" src="app.js?v=1.0.77"></script>
 
 </body>
 </html>

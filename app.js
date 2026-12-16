@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=1.0.76';
+import PPPlayer from './sdk/pplayer-sdk.js?v=1.0.77';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -17,6 +17,7 @@ const ui = {
     record: $('appRecordBtn'),
     fullscreen: $('appFullscreenBtn'),
     stats: $('appStatsBtn'),
+    debugUpload: $('appDebugUploadBtn'),
 };
 
 const params = new URLSearchParams(window.location.search);
@@ -40,6 +41,10 @@ let volume = 100;
 let lastAudibleVolume = 100;
 let statsVisible = true;
 let syncTimer = null;
+let manualQuality = null;
+let qualityInteracting = false;
+let qualityInteractionAt = 0;
+let pendingQualityTracks = null;
 
 function setStatus(text, isError = false) {
     ui.status.textContent = text || '';
@@ -106,7 +111,27 @@ function updateRecordLabel(recording) {
     ui.record.title = recording ? 'Stop Recording' : 'Record 60s (WebM)';
 }
 
+function isQualityInteracting() {
+    return qualityInteracting || document.activeElement === ui.quality;
+}
+
+function markQualityInteraction() {
+    qualityInteractionAt = Date.now();
+}
+
+function flushPendingQualityTracks() {
+    if (!pendingQualityTracks || isQualityInteracting()) return;
+    const pending = pendingQualityTracks;
+    pendingQualityTracks = null;
+    fillQuality(pending.tracks, pending.activeId, pending.opts);
+}
+
 function fillQuality(tracks, activeId, opts = {}) {
+    if (isQualityInteracting()) {
+        pendingQualityTracks = { tracks, activeId, opts };
+        return;
+    }
+    pendingQualityTracks = null;
     const allowAuto = opts.auto !== false;
     const videos = tracks.filter((track) => track.type === 'video').slice()
         .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
@@ -131,8 +156,12 @@ function fillQuality(tracks, activeId, opts = {}) {
         ui.quality.appendChild(option);
     }
     ui.quality.disabled = (videos.length === 0 && audios.length === 0) || !playing;
-    const desired = activeId !== undefined && activeId !== null ? String(activeId)
-        : (allowAuto ? 'auto' : (videos.length ? String(videos[0].id) : (audios.length ? String(audios[0].id) : '')));
+    const manualStillAvailable = manualQuality !== null &&
+        tracks.some((track) => String(track.id) === manualQuality);
+    if (manualQuality !== null && !manualStillAvailable) manualQuality = null;
+    const desired = manualStillAvailable ? manualQuality
+        : (activeId !== undefined && activeId !== null ? String(activeId)
+            : (allowAuto ? 'auto' : (videos.length ? String(videos[0].id) : (audios.length ? String(audios[0].id) : ''))));
     if ([...ui.quality.options].some((option) => option.value === desired)) {
         ui.quality.value = desired;
     }
@@ -163,9 +192,15 @@ async function syncUi() {
         playing = true;
         setWsStatus(true);
         setControlsEnabled(true);
-        if (state.quality && ui.quality.value !== state.quality &&
-            [...ui.quality.options].some((option) => option.value === state.quality)) {
-            ui.quality.value = state.quality;
+        // Do not rewrite the select while iOS Safari's native picker is open:
+        // its wheel is bound to the element value, and a 1Hz write back to
+        // "auto" makes manual selection snap back before change fires.
+        if (!isQualityInteracting() && Date.now() - qualityInteractionAt > 1200) {
+            const desiredQuality = manualQuality !== null ? manualQuality : state.quality;
+            if (desiredQuality && ui.quality.value !== desiredQuality &&
+                [...ui.quality.options].some((option) => option.value === desiredQuality)) {
+                ui.quality.value = desiredQuality;
+            }
         }
         if (videoPaused !== state.videoPaused) {
             videoPaused = state.videoPaused;
@@ -244,6 +279,10 @@ async function applyStreamViewport(options) {
 
 async function play(options) {
     playStartedAt = performance.now();
+    manualQuality = null;
+    qualityInteracting = false;
+    qualityInteractionAt = 0;
+    pendingQualityTracks = null;
     setStatus('Starting...');
     setWsStatus(false);
     try {
@@ -345,6 +384,10 @@ async function exitPlayback() {
     stopSync();
     playing = false;
     playStartedAt = 0;
+    manualQuality = null;
+    qualityInteracting = false;
+    qualityInteractionAt = 0;
+    pendingQualityTracks = null;
     window.WebRtcPresentation?.detach(player.video);
     try {
         // Stop is a real stop, not a warm-session park: keeping the WHEP
@@ -375,9 +418,32 @@ ui.p2p.addEventListener('change', () => {
     });
 });
 
+ui.quality.addEventListener('focus', () => {
+    qualityInteracting = true;
+    markQualityInteraction();
+});
+ui.quality.addEventListener('touchstart', () => {
+    qualityInteracting = true;
+    markQualityInteraction();
+}, { passive: true });
+ui.quality.addEventListener('pointerdown', () => {
+    qualityInteracting = true;
+    markQualityInteraction();
+});
+ui.quality.addEventListener('blur', () => {
+    qualityInteracting = false;
+    markQualityInteraction();
+    flushPendingQualityTracks();
+});
+
 ui.quality.addEventListener('change', () => {
+    qualityInteracting = false;
+    markQualityInteraction();
+    const target = ui.quality.value;
+    manualQuality = target === 'auto' ? null : target;
+    flushPendingQualityTracks();
     if (!playing) return;
-    player.switch_quality(ui.quality.value).catch((error) => {
+    player.switch_quality(target).catch((error) => {
         setStatus(error.message, true);
     });
 });
@@ -448,6 +514,60 @@ ui.stats.addEventListener('click', async () => {
         setStatus(error.message, true);
     }
 });
+
+let debugUploading = false;
+
+function cachedConsoleLog() {
+    const dump = window.__PP_DEBUG_LOGS__ && typeof window.__PP_DEBUG_LOGS__.dump === 'function'
+        ? window.__PP_DEBUG_LOGS__.dump() : '';
+    let pageUrl = window.location.href;
+    try {
+        const url = new URL(pageUrl);
+        if (url.searchParams.has('txSecret')) url.searchParams.set('txSecret', '[redacted]');
+        pageUrl = url.toString();
+    } catch {}
+    const header = [
+        '# pplayer console log',
+        `time: ${new Date().toISOString()}`,
+        `url: ${pageUrl}`,
+        `userAgent: ${navigator.userAgent || ''}`,
+        `ppcenter: ${queryPpcenter}`,
+        `stream: ${ui.stream.value.trim()}`,
+        '',
+    ].join('\n');
+    return header + (dump || '(no console output captured)');
+}
+
+async function uploadDebugLog() {
+    if (debugUploading) return;
+    debugUploading = true;
+    setStatus('Uploading console log...');
+    try {
+        const endpoint = `${queryPpcenter.replace(/\/+$/, '')}/v1/debug/logs`;
+        const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: cachedConsoleLog(),
+        });
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) {
+            throw new Error((payload && (payload.message || payload.msg)) || `HTTP ${response.status}`);
+        }
+        const id = payload && (payload.id || (payload.data && payload.data.id));
+        const printUrl = payload && (payload.printUrl || (payload.data && payload.data.printUrl));
+        if (printUrl) {
+            ui.debugUpload.title = `Uploaded. Print: ${printUrl}`;
+            console.log(`[DebugLog] uploaded id=${id} print=${printUrl}`);
+        }
+        setStatus(`Console log uploaded: ${id || 'ok'}`);
+    } catch (error) {
+        setStatus(`Console log upload failed: ${error.message}`, true);
+    } finally {
+        debugUploading = false;
+    }
+}
+
+if (ui.debugUpload) ui.debugUpload.addEventListener('click', uploadDebugLog);
 
 ui.stream.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' || ui.start.disabled) return;

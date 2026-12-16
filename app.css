@@ -269,7 +269,7 @@ button:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; anima
         margin: 0;
     }
     .toolbar-row .push-right {
-        grid-column: span 2;
+        grid-column: auto;
         margin-left: 0;
     }
 
@@ -359,6 +359,6 @@ button:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; anima
         height: 36px;
     }
     .toolbar-row .push-right {
-        grid-column: span 2;
+        grid-column: auto;
     }
 }

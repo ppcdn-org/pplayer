@@ -18,6 +18,8 @@ function fixture() {
     let nextId = 0;
     let playCalls = 0;
     let rejectPlay = null;
+    let startStreamCalls = 0;
+    let peerState = 'connected';
     const timers = new Map();
     const listeners = new Map();
 
@@ -61,7 +63,7 @@ function fixture() {
         },
         clearTimeout(id) { timers.delete(id); },
         console: { log() {}, warn() {} },
-        video, document, window,
+        video,         document, window,
         abrEngine: { currentTrackId: 2, audioTrackId: 9 },
         videoPaused: false,
         heavyLagAudio: null,
@@ -74,16 +76,28 @@ function fixture() {
         lagTracker: { cancelStall() {} },
         clearHeavyLagTimer() {},
         videoFreezeSince: null,
+        lastStartManual: false,
+        showToast() {},
+        playbackPeer() { return { connectionState: peerState }; },
+        startStream() { startStreamCalls++; },
     };
     const helpers = runInNewContext(
         pauseCode + '\n' + code +
-        '\n({ pauseVideoIntentionally, cancelAutoResume, ensurePlaybackNotPaused });', sandbox);
+        `\n({
+            pauseVideoIntentionally,
+            cancelAutoResume,
+            ensurePlaybackNotPaused,
+            scheduleLifecycleRecovery,
+            __setLastDecodedVideoAt(value) { lastDecodedVideoAt = value; },
+        });`, sandbox);
     return {
         video, document, window, sandbox, ...helpers,
         get playCalls() { return playCalls; },
+        get startStreamCalls() { return startStreamCalls; },
         get timers() { return timers; },
         rejectNext(name) { rejectPlay = name; },
         allowPlay() { rejectPlay = null; },
+        setPeerState(state) { peerState = state; },
         advance(ms) { now += ms; },
         emitDocument(type, event) { emit(document, type, event); },
         emitVideo(type, event) { emit(video, type, event); },
@@ -198,4 +212,40 @@ test('a pause triggered by a tap on native video controls stays paused', async (
     f.emitVideo('pause');
     await settle();
     assert.equal(f.playCalls, 1);
+});
+
+test('visible resume with fresh decoded frames does not restart the session', () => {
+    const f = fixture();
+    f.emitDocument('visibilitychange');
+    f.__setLastDecodedVideoAt(11_000);
+    f.advance(2_500);
+    f.runTimer(2_500);
+    assert.equal(f.startStreamCalls, 0);
+});
+
+test('visible resume restarts when the peer is disconnected or frames never decode', () => {
+    const frozen = fixture();
+    frozen.emitDocument('visibilitychange');
+    frozen.advance(2_500);
+    frozen.runTimer(2_500);
+    assert.equal(frozen.startStreamCalls, 1);
+
+    const disconnected = fixture();
+    disconnected.setPeerState('disconnected');
+    disconnected.emitDocument('visibilitychange');
+    disconnected.__setLastDecodedVideoAt(11_000);
+    disconnected.advance(2_500);
+    disconnected.runTimer(2_500);
+    assert.equal(disconnected.startStreamCalls, 1);
+});
+
+test('visible resume does not restart while play() is still awaiting a gesture', async () => {
+    const f = fixture();
+    f.rejectNext('NotAllowedError');
+    f.video.paused = true;
+    f.emitDocument('visibilitychange');
+    await settle();
+    f.advance(2_500);
+    f.runTimer(2_500);
+    assert.equal(f.startStreamCalls, 0);
 });
