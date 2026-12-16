@@ -6747,7 +6747,7 @@ __modules["/abr-engine.mjs"] = function (module, exports, __require) {
 // Client-side ABR. After stable playback, try the next video layer on
 // the existing WebRTC session and keep it if media stays healthy.
 const ABR_CFG = {
-    WARMUP_MS: 4000,
+    WARMUP_MS: 60000,
     LAYER_SETTLE_MS: 4000,
     PENDING_TIMEOUT_MS: 8000,
 

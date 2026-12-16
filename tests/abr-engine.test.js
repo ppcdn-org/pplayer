@@ -8,7 +8,7 @@ const tracks = [360, 720, 1080, 1440].map((height, i) => ({
     id: 3 - i, type: 'video', bitrate: 400000 * 2 ** i, height, width: height * 2,
 })).concat({ id: 9, type: 'audio' });
 
-function fixture(active = 2) {
+function fixture(active = 2, { skipWarmup = true } = {}) {
     let time = 0;
     const modules = {};
     const start = sdk.indexOf('__modules["/abr-engine.mjs"]');
@@ -20,6 +20,7 @@ function fixture(active = 2) {
     modules['/abr-engine.mjs']({}, exports);
     const abr = new exports.ABREngine();
     abr.setTracks(tracks, active);
+    if (skipWarmup) time += 60_000;
     return {
         abr,
         tick(extra = {}) {
@@ -39,9 +40,11 @@ function fixture(active = 2) {
 const low = { fps: 21, statsFps: 21 };
 const stall = { fps: 0, jitterOutputFps: 0, frozen: true };
 
-test('four-second warmup and three corroborated low-FPS samples drop one rung', () => {
-    const f = fixture(0);
-    f.hold(5, { ...low, jitterOutputFps: 21 });
+test('60-second warmup and three corroborated low-FPS samples drop one rung', () => {
+    const f = fixture(0, { skipWarmup: false });
+    f.hold(59, { ...low, jitterOutputFps: 21 });
+    assert.equal(f.tick({ ...low, jitterOutputFps: 21 }), null);
+    assert.equal(f.tick({ ...low, jitterOutputFps: 21 }), null);
     assert.equal(f.tick({ ...low, jitterOutputFps: 21 }).targetTrackId, 1);
 });
 
@@ -52,7 +55,7 @@ test('low FPS alone and TCP packet loss do not downgrade', () => {
 test('UDP loss corroborates low FPS', () => {
     const f = fixture(0);
     const bad = { ...low, protocol: 'udp', lossPct: 2 };
-    f.hold(5, bad);
+    f.hold(2, bad);
     assert.equal(f.tick(bad).targetTrackId, 1);
 });
 
@@ -70,13 +73,13 @@ test('heavy freeze skips to the lowest video layer, then audio', () => {
         assert.equal(f.tick({ ...stall, freezeSeconds: 6 }).targetTrackId, to);
     }
     const f = fixture(3);
-    f.hold(8, stall);
+    f.hold(5, stall);
     assert.equal(f.tick(stall).targetTrackId, 9);
 });
 
 test('25 healthy seconds start a trial and 15 seconds confirm it, independent of capacity', () => {
     const f = fixture();
-    f.hold(28, { incomingKbps: 1 });
+    f.hold(25, { incomingKbps: 1 });
     assert.equal(f.tick({ incomingKbps: 1 }).targetTrackId, 1);
     f.abr.notifyLayerSwitched(1);
     f.hold(14);
@@ -88,7 +91,7 @@ test('25 healthy seconds start a trial and 15 seconds confirm it, independent of
 test('a missed switch ACK or a missing first frame rolls back', () => {
     for (const acknowledged of [false, true]) {
         const f = fixture();
-        f.hold(28);
+        f.hold(25);
         assert.equal(f.tick().targetTrackId, 1);
         if (acknowledged) f.abr.notifyLayerSwitched(1);
         const samples = { layerSwitchRendering: true, hasVideoSample: false };
@@ -110,14 +113,15 @@ test('repeated failures back off for 90 seconds, 3 minutes, then 10 minutes', ()
 
 test('persistent trial stalls roll back before the verification deadline', () => {
     const f = fixture();
-    f.hold(28);
+    f.hold(25);
     assert.equal(f.tick().targetTrackId, 1);
     f.abr.notifyLayerSwitched(1);
     f.hold(5, stall);
     assert.equal(f.tick(stall).reason, 'upgrade_rollback');
     f.abr.beginSession();
     f.abr.setTracks(tracks, 2);
-    f.hold(30);
+    f.advance(60_000);
+    f.hold(5);
     assert.equal(f.abr.lastReason, 'upgrade_backoff');
 });
 
