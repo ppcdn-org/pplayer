@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=1.0.75';
+import PPPlayer from './sdk/pplayer-sdk.js?v=1.0.76';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -219,7 +219,16 @@ function streamNameFromOptions(options) {
     return '';
 }
 
+function isCompactViewport() {
+    if (typeof window === 'undefined') return false;
+    return window.innerWidth <= 900 ||
+        (window.innerHeight <= 540 && window.innerWidth > window.innerHeight);
+}
+
 function viewportForStreamName(streamName) {
+    if (isCompactViewport()) {
+        return { width: '100%', height: '100%', aspectRatio: null, fit: 'contain' };
+    }
     const last = String(streamName || '').trim().slice(-1).toLowerCase();
     if (last === 'h') return { width: 1280, height: 720, fit: 'contain' };
     if (last === 'v') return { width: 720, height: 1280, fit: 'contain' };

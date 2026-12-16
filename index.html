@@ -3,25 +3,31 @@
 <head>
     <meta charset="UTF-8">
     <link rel="icon" type="image/x-icon" href="favicon.ico">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#1a1a1a">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="format-detection" content="telephone=no">
     <title>pplayer</title>
-    <link rel="stylesheet" href="app.css?v=1.0.74">
+    <link rel="stylesheet" href="app.css?v=1.0.76">
 </head>
 <body>
 
 <div id="controls">
-    <div class="controls-row">
+    <div class="controls-row stream-row">
         <label for="appStreamInput">Stream:</label>
         <input type="text" id="appStreamInput" value="keyc0c021b8ef993bcc/B01-frontView/h264"
                placeholder="appId/streamName (optionally /h264 or /hevc)"
-               title="Type appId/streamName to play your own stream. Append /h264 or /hevc to force the codec.">
+               title="Type appId/streamName to play your own stream. Append /h264 or /hevc to force the codec."
+               autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
         <span id="appStatus" title="Status"></span>
     </div>
-    <div class="controls-row">
+    <div class="controls-row toolbar-row">
         <div class="ws-wrap">
             <span id="appWsStatus" class="ws-status" title="Signaling Status"></span>
             <label for="appQualitySelect">Quality:</label>
-            <select id="appQualitySelect" disabled>
+            <select id="appQualitySelect" aria-label="Quality" disabled>
                 <option value="auto">Auto (Waiting...)</option>
             </select>
         </div>
@@ -32,17 +38,17 @@
             P2P
         </label>
 
-        <button id="appStartBtn" title="Start" disabled>&#x25B6;</button>
-        <button id="appExitBtn" title="Exit" disabled>&#x23F9;</button>
-        <button id="appPauseVideoBtn" title="Pause Video" disabled>&#x23F8;</button>
-        <button id="appPauseAudioBtn" title="Pause Audio" disabled>&#x23F8;</button>
-        <button id="appMuteBtn" title="Unmute" disabled>&#x1F507;</button>
+        <button id="appStartBtn" title="Start" aria-label="Start" disabled>&#x25B6;</button>
+        <button id="appExitBtn" title="Exit" aria-label="Exit" disabled>&#x23F9;</button>
+        <button id="appPauseVideoBtn" title="Pause Video" aria-label="Pause Video" disabled>&#x23F8;</button>
+        <button id="appPauseAudioBtn" title="Pause Audio" aria-label="Pause Audio" disabled>&#x23F8;</button>
+        <button id="appMuteBtn" title="Unmute" aria-label="Unmute" disabled>&#x1F507;</button>
         <input type="range" id="appVolumeSlider" class="volume-slider" min="0" max="100" step="1"
                value="100" title="Volume 100%" aria-label="Volume" disabled>
-        <button id="appSnapshotBtn" title="Snapshot" disabled>&#x1F4F7;</button>
-        <button id="appRecordBtn" title="Record 60s (WebM)" disabled>&#x23FA;</button>
-        <button id="appStatsBtn" title="Show / hide statistics" disabled>&#x1F4CA;</button>
-        <button id="appFullscreenBtn" class="push-right" title="Fullscreen" disabled>&#x26F6;</button>
+        <button id="appSnapshotBtn" title="Snapshot" aria-label="Snapshot" disabled>&#x1F4F7;</button>
+        <button id="appRecordBtn" title="Record 60s (WebM)" aria-label="Record 60s (WebM)" disabled>&#x23FA;</button>
+        <button id="appStatsBtn" title="Show / hide statistics" aria-label="Show / hide statistics" disabled>&#x1F4CA;</button>
+        <button id="appFullscreenBtn" class="push-right" title="Fullscreen" aria-label="Fullscreen" disabled>&#x26F6;</button>
     </div>
 </div>
 
@@ -53,7 +59,7 @@
 </div>
 
 <script src="./sdk/webrtc-presentation.js?v=1.0.2"></script>
-<script type="module" src="app.js?v=1.0.75"></script>
+    <script type="module" src="app.js?v=1.0.76"></script>
 
 </body>
 </html>

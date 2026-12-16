@@ -2256,6 +2256,7 @@ video.addEventListener('pause', () => {
     lagTracker.cancelStall();
     clearHeavyLagTimer();
     videoFreezeSince = null;
+    handleUnexpectedVideoPause();
 });
 
 // Keep the shared media element playing so audio continues in the background.
@@ -2282,6 +2283,165 @@ function showToast(text) {
         toast.style.opacity = '0';
         setTimeout(() => toast.remove(), 500);
     }, 3000);
+}
+
+// iOS Safari can pause an already-playing muted inline <video> when Low Power
+// Mode turns on. Keep the same WebRTC session and video element, and retry
+// play() automatically. If Safari still requires a gesture, the next touch or
+// key anywhere outside a control triggers the same retry.
+const AUTO_RESUME_RETRY_DELAYS_MS = [300, 1000, 2500, 5000];
+const AUTO_RESUME_INTENT_GUARD_MS = 1200;
+const AUTO_RESUME_VIDEO_GESTURE_MS = 700;
+const AUTO_RESUME_GESTURE_THROTTLE_MS = 300;
+let autoResumeTimer = null;
+let autoResumeAttempts = 0;
+let autoResumePending = false;
+let autoResumeSuppressedUntil = 0;
+let autoResumeUserPaused = false;
+let autoResumeLastVideoGestureAt = 0;
+let autoResumeLastGestureAttemptAt = 0;
+
+function markIntentionalVideoPause() {
+    autoResumeSuppressedUntil = Date.now() + AUTO_RESUME_INTENT_GUARD_MS;
+    cancelAutoResume();
+}
+
+function pauseVideoIntentionally() {
+    markIntentionalVideoPause();
+    video.pause();
+}
+
+function cancelAutoResume() {
+    if (autoResumeTimer !== null) {
+        clearTimeout(autoResumeTimer);
+        autoResumeTimer = null;
+    }
+    autoResumePending = false;
+    autoResumeAttempts = 0;
+}
+
+function isAudioOnlyPlayback() {
+    return !!(abrEngine && abrEngine.audioTrackId !== null &&
+        abrEngine.currentTrackId === abrEngine.audioTrackId);
+}
+
+function shouldAutoResumePlayback() {
+    if (!video || !video.srcObject || document.hidden || streamParked) return false;
+    if (videoPaused || heavyLagAudio || autoResumeUserPaused || isAudioOnlyPlayback()) return false;
+    if (Date.now() < autoResumeSuppressedUntil) return false;
+    if (!(reader || playbackRace || activePlaybackPath || currentMediaStream)) return false;
+    return video.paused === true;
+}
+
+function scheduleAutoResume(delay) {
+    if (!autoResumePending || autoResumeTimer !== null) return;
+    if (!shouldAutoResumePlayback()) return;
+    autoResumeTimer = setTimeout(() => {
+        autoResumeTimer = null;
+        attemptAutoResume();
+    }, Math.max(0, delay));
+}
+
+function attemptAutoResume(fromGesture = false) {
+    if (autoResumeTimer !== null) {
+        clearTimeout(autoResumeTimer);
+        autoResumeTimer = null;
+    }
+    if (!shouldAutoResumePlayback()) {
+        if (!video || !video.srcObject || !video.paused) cancelAutoResume();
+        return false;
+    }
+    autoResumePending = true;
+    autoResumeAttempts++;
+    const attempt = autoResumeAttempts;
+    let pending;
+    try {
+        pending = video.play();
+    } catch (err) {
+        pending = Promise.reject(err);
+    }
+    Promise.resolve(pending).then(() => {
+        if (!video.paused) {
+            console.log(`[Video] Playback resumed automatically (attempt ${attempt})`);
+            cancelAutoResume();
+        }
+    }).catch((err) => {
+        if (!shouldAutoResumePlayback()) return;
+        autoResumePending = true;
+        const reason = err && err.name ? err.name : String(err);
+        const delay = AUTO_RESUME_RETRY_DELAYS_MS[attempt - 1];
+        if (delay !== undefined) {
+            console.warn(`[Video] Automatic resume attempt ${attempt} blocked (${reason}); retrying in ${delay}ms`);
+            scheduleAutoResume(delay);
+        } else {
+            console.warn(`[Video] Automatic resume blocked (${reason}); waiting for a gesture or visibility change`);
+        }
+    });
+    return true;
+}
+
+function handleUnexpectedVideoPause() {
+    if (!video || !video.srcObject || document.hidden || streamParked) return;
+    if (videoPaused || heavyLagAudio || autoResumeUserPaused || isAudioOnlyPlayback()) return;
+    if (Date.now() < autoResumeSuppressedUntil) return;
+    if (autoResumeLastVideoGestureAt &&
+        Date.now() - autoResumeLastVideoGestureAt < AUTO_RESUME_VIDEO_GESTURE_MS) {
+        autoResumeUserPaused = true;
+        cancelAutoResume();
+        return;
+    }
+    autoResumePending = true;
+    autoResumeAttempts = 0;
+    console.log('[Video] Playback paused unexpectedly; trying to restore it');
+    attemptAutoResume();
+}
+
+function tryResumeAfterLifecycle() {
+    if (document.hidden || !shouldAutoResumePlayback()) return;
+    autoResumePending = true;
+    autoResumeAttempts = 0;
+    attemptAutoResume();
+}
+
+function ensurePlaybackNotPaused() {
+    if (autoResumePending || autoResumeTimer !== null) return;
+    if (!shouldAutoResumePlayback()) return;
+    autoResumePending = true;
+    autoResumeAttempts = 0;
+    attemptAutoResume();
+}
+
+function onAutoResumeGesture(event) {
+    if (!autoResumePending || !video || !video.paused || document.hidden) return;
+    if (Date.now() - autoResumeLastGestureAttemptAt < AUTO_RESUME_GESTURE_THROTTLE_MS) return;
+    if (event && event.target && typeof event.target.closest === 'function' &&
+        event.target.closest('button, input, select, textarea, a, option, [role="button"]')) return;
+    if (!shouldAutoResumePlayback()) return;
+    autoResumeLastGestureAttemptAt = Date.now();
+    autoResumeAttempts = 0;
+    attemptAutoResume(true);
+}
+
+if (video) {
+    const markVideoGesture = () => { autoResumeLastVideoGestureAt = Date.now(); };
+    ['pointerdown', 'touchstart', 'mousedown', 'keydown'].forEach((name) => {
+        video.addEventListener(name, markVideoGesture, true);
+    });
+    const onPlaybackStarted = () => {
+        autoResumeUserPaused = false;
+        autoResumeSuppressedUntil = 0;
+        cancelAutoResume();
+    };
+    video.addEventListener('play', onPlaybackStarted);
+    video.addEventListener('playing', onPlaybackStarted);
+    ['touchend', 'click', 'keydown'].forEach((name) => {
+        document.addEventListener(name, onAutoResumeGesture, true);
+    });
+    document.addEventListener('visibilitychange', tryResumeAfterLifecycle);
+    if (typeof window !== 'undefined' && window.addEventListener) {
+        window.addEventListener('pageshow', tryResumeAfterLifecycle);
+        window.addEventListener('focus', tryResumeAfterLifecycle);
+    }
 }
 
 document.getElementById('startPlay') || document.getElementById('startBtn').addEventListener('click', () => {
@@ -4113,7 +4273,7 @@ function pauseVideoForAudioOnly() {
     captureAudioOnlyCover();
     if (video && !video.paused) {
         console.log('[Main] Pausing video for audio-only mode');
-        video.pause();
+        pauseVideoIntentionally();
     }
 }
 
@@ -4360,6 +4520,7 @@ async function updateStats() {
         return;
     }
 
+    ensurePlaybackNotPaused();
     try {
         if (heavyLagAudio) {
             if (currentMediaStream) attachPlaybackMedia(currentMediaStream);
@@ -4996,7 +5157,7 @@ function parkWarmSession() {
         clearInterval(statsInterval);
         statsInterval = null;
     }
-    video.pause();
+    pauseVideoIntentionally();
     catchUpController.reset();
     stallWatchdog.reset();
     lagTracker.reset();
@@ -5285,7 +5446,7 @@ function apiSetMediaPaused(kind, paused = true) {
     }
     if (kind === 'video') {
         videoPaused = wantPaused;
-        if (wantPaused) video.pause();
+        if (wantPaused) pauseVideoIntentionally();
         else video.play().catch(() => {});
     } else {
         audioPaused = wantPaused;

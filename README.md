@@ -233,6 +233,7 @@ Auto ABR evaluates real playback on the active WebRTC connection about once a se
 - While the page is hidden, hidden time is not counted as a video stall. The shared media element is not paused, so audio can continue in the background.
 - When the page becomes visible again, the browser/playback path resumes rendering. Heavy lag or a P2P disconnect can trigger audio-only or an edge fallback.
 - Audio-only fallback shows the last frame as a cover so the player area does not go black.
+- If the browser pauses an already-playing video unexpectedly (for example iOS Low Power Mode), the player keeps the same WebRTC session and retries `play()` automatically on the existing media element. If a user gesture is still required, the next touch or key outside a control retries playback; explicit pauses, audio-only mode, and parked sessions are left alone.
 
 ## Telemetry
 
