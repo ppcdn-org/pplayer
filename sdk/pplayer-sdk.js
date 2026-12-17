@@ -2968,7 +2968,7 @@ function negotiateAndConnect(generation, url, codecType, platform) {
             transportTrial: race ? transport : null,
             comparedTransports: Boolean(race),
             rememberTransport: platform && !race,
-            onSessionEnd: (sessionId) => {
+            onSessionEnd: (sessionId, renegotiating = false) => {
                 if (isActive() && sessionId && controlClient?.sessionId === sessionId) {
                     if (leg.layerIcePreference === 'udp' && !leg.pendingLayerAfterTransportSwitch &&
                         videoPaused && abrEngine.currentTrackId === abrEngine.audioTrackId && abrEngine.audioTrackId !== null) {
@@ -2976,6 +2976,12 @@ function negotiateAndConnect(generation, url, codecType, platform) {
                             trackId: abrEngine.audioTrackId, reason: abrEngine.audioOnlyAuto ? ABR_REASON_AUTO_BANDWIDTH : 'manual_user',
                             trial: null, backoffUntil: abrEngine.upgradeBackoffUntil, backoffMs: abrEngine.upgradeBackoffMs,
                         };
+                    }
+                    if (renegotiating) {
+                        // Keep the control socket alive across the WHEP session
+                        // swap: detach it from the dying session and re-attach
+                        // once the new session is ready.
+                        return controlClient.detach();
                     }
                     controlClient.close();
                     controlClient = null;
@@ -4084,13 +4090,6 @@ function initControlClient(whepUrl, sessionId) {
     // The client owns reconnects for this WHEP session, including when a P2P
     // trial re-selects the same edge leg.
     if (controlClient?.sessionId === sessionId) return;
-    // Destroy previous client to stop stale reconnects (and, when the WHEP
-    // reader reconnected with a new session id, make sure the old session's
-    // control retry loop is gone before dialing the new one).
-    if (controlClient) {
-        controlClient.close();
-        controlClient = null;
-    }
     // New WHEP session (including a reconnect after the link dropped): the
     // previous session's active layer / pending switch no longer apply. Without
     // this, a reconnect that starts at 720p kept the old "current = 360p"
@@ -4100,8 +4099,7 @@ function initControlClient(whepUrl, sessionId) {
         abrEngine.beginSession();
     }
     const trace = startupTrace;
-    startupMark('control-ws-start', '', trace, 'pc-connected');
-    controlClient = new MMXControlClient(whepUrl, sessionId, {
+    const callbacks = {
 		onMediaState: updateMediaState,
         onConnected: () => {
             startupMark('control-ws-connected', '', trace, 'control-ws-start');
@@ -4289,7 +4287,18 @@ function initControlClient(whepUrl, sessionId) {
                 layerSelect.value = id;
             }
         }
-    });
+    };
+    if (controlClient && controlClient.canReuseFor(whepUrl)) {
+        startupMark('control-ws-attach', '', trace, 'pc-connected');
+        controlClient.rebind(whepUrl, sessionId, callbacks);
+        return;
+    }
+    if (controlClient) {
+        controlClient.close();
+        controlClient = null;
+    }
+    startupMark('control-ws-start', '', trace, 'pc-connected');
+    controlClient = new MMXControlClient(whepUrl, sessionId, callbacks);
 }
 
 // ✅ NEW: Handle video resume after audio-only mode
@@ -5840,17 +5849,25 @@ class MMXControlClient {
         this.handshakeTimer = null;
         this.reconnectDelay = CONTROL_WS_RETRY_BASE_MS;
         this.lastMessageAt = 0;
+        this.pendingDetach = null;
+        this.pathName = '';
+        this.wsHost = '';
+        this.wsProtocol = 'ws:';
 
-        // 1. Parse the WHEP URL to extract host, protocol, and path
+        this._setEndpoint(whepUrl, sessionId);
+        playbackDebugLog(`[WS] Path: ${this.pathName}, URL: ${this.wsUrl}`);
+
+        this.connect();
+    }
+
+    _endpointFor(whepUrl) {
         let pathName = '';
         let wsHost = '';
         let wsProtocol = 'ws:';
-
         try {
             const urlObj = new URL(whepUrl);
             wsHost = urlObj.host;
             wsProtocol = urlObj.protocol === 'https:' ? 'wss:' : 'ws:';
-
             const parts = urlObj.pathname.split('/');
             const whepIndex = parts.indexOf('whep');
             if (whepIndex > 0) {
@@ -5865,13 +5882,93 @@ class MMXControlClient {
         } catch (e) {
             console.error('[WS] URL Parse Error:', e);
         }
+        return { wsProtocol, wsHost, pathName };
+    }
 
-        // 2. Build the WebSocket URL (reusing the WHEP HTTP port)
-        this.wsUrl = `${wsProtocol}//${wsHost}/ws/control?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(pathName)}`;
+    _setEndpoint(whepUrl, sessionId) {
+        const endpoint = this._endpointFor(whepUrl);
+        this.wsProtocol = endpoint.wsProtocol;
+        this.wsHost = endpoint.wsHost;
+        this.pathName = endpoint.pathName;
+        this.sessionId = sessionId;
+        this.wsUrl = `${endpoint.wsProtocol}//${endpoint.wsHost}/ws/control?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(endpoint.pathName)}`;
+    }
 
-        playbackDebugLog(`[WS] Path: ${pathName}, URL: ${this.wsUrl}`);
-        
-        this.connect();
+    canReuseFor(whepUrl) {
+        if (this.isIntentionalClose) return false;
+        const endpoint = this._endpointFor(whepUrl);
+        return endpoint.wsProtocol === this.wsProtocol &&
+            endpoint.wsHost === this.wsHost &&
+            endpoint.pathName === this.pathName;
+    }
+
+    rebind(whepUrl, sessionId, callbacks) {
+        if (callbacks) this.callbacks = callbacks;
+        if (this.isIntentionalClose) return;
+        this._setEndpoint(whepUrl, sessionId);
+        playbackDebugLog(`[WS] Rebind session: ${sessionId}, URL: ${this.wsUrl}`);
+        if (this.handshakeTimer !== null) {
+            clearTimeout(this.handshakeTimer);
+            this.handshakeTimer = null;
+        }
+        if (this.reconnectTimer !== null) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        this.ready = false;
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            const ws = this.ws;
+            try {
+                ws.send(JSON.stringify({
+                    msg_id: crypto.randomUUID(),
+                    type: 'ATTACH_SESSION',
+                    timestamp: Math.floor(Date.now() / 1000),
+                    data: { session_id: sessionId },
+                }));
+            } catch (e) {
+                console.warn('[WS] Attach failed:', e);
+                ws.close();
+                return;
+            }
+            this.handshakeTimer = setTimeout(() => {
+                if (this.ws === ws && !this.ready) ws.close();
+            }, CONTROL_WS_HANDSHAKE_MS);
+        } else if (this.ws) {
+            // Socket is still connecting to the previous session's URL.
+            this.ws.close();
+        } else {
+            this.reconnectDelay = CONTROL_WS_RETRY_BASE_MS;
+            this.connect();
+        }
+    }
+
+    detach() {
+        if (this.isIntentionalClose || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            return Promise.resolve();
+        }
+        return new Promise((resolve) => {
+            let settled = false;
+            let timeout = null;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                if (timeout !== null) clearTimeout(timeout);
+                if (this.pendingDetach === finish) this.pendingDetach = null;
+                resolve();
+            };
+            timeout = setTimeout(finish, 500);
+            this.pendingDetach = finish;
+            try {
+                this.ws.send(JSON.stringify({
+                    msg_id: crypto.randomUUID(),
+                    type: 'DETACH_SESSION',
+                    timestamp: Math.floor(Date.now() / 1000),
+                    data: {},
+                }));
+            } catch (e) {
+                finish();
+            }
+        });
     }
 
     connect() {
@@ -5909,6 +6006,7 @@ class MMXControlClient {
             clearTimeout(this.handshakeTimer);
             playbackDebugLog(`[WS] Closed (Code: ${e.code}, Reason: ${e.reason})`);
             this.stopHeartbeat();
+            if (this.pendingDetach) this.pendingDetach();
             this.callbacks.onDisconnected?.();
             if (this.isIntentionalClose) return;
             const delay = jitteredDelay(this.reconnectDelay);
@@ -6002,6 +6100,10 @@ class MMXControlClient {
                 const errMsg = data?.message || data?.error || 'Unknown Error';
                 const errCode = data?.code || 'N/A';
                 console.error(`[WS] Server Error: ${errMsg} (${errCode})`);
+                break;
+
+            case 'DETACHED':
+                if (this.pendingDetach) this.pendingDetach();
                 break;
 
             case 'PONG':
@@ -6106,6 +6208,7 @@ class MMXControlClient {
     close() {
         // [Added] Mark as intentional close so it does not trigger a reconnect
         this.isIntentionalClose = true;
+        if (this.pendingDetach) this.pendingDetach();
         
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
         clearTimeout(this.handshakeTimer);
@@ -6727,29 +6830,37 @@ class MediaMTXWebRTCReader {
     }
     console.warn(`[ICE] re-negotiating this WHEP session over ${transport.toUpperCase()}`);
     this.state = 'restarting';
-    this.conf.onSessionEnd?.(this.sessionId);
-    const staleSessionUrl = this.sessionUrl;
-    if (this.pc !== null) {
-      this.pc.close();
-      this.pc = null;
-    }
-    this.offerData = null;
-    this.sessionUrl = null;
-    this._sessionUUID = null;
-    this.queuedCandidates = [];
-    if (staleSessionUrl) {
-      fetch(staleSessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
-    }
-    if (this.restartTimeout !== null) {
-      clearTimeout(this.restartTimeout);
-      this.restartTimeout = null;
-    }
-    this.restartTimeout = window.setTimeout(() => {
-      this.restartTimeout = null;
+    const detachResult = this.conf.onSessionEnd?.(this.sessionId, true);
+    const finishRestart = () => {
       if (this.state !== 'restarting') return;
-      this.state = 'running';
-      this.#start();
-    }, 0);
+      const staleSessionUrl = this.sessionUrl;
+      if (this.pc !== null) {
+        this.pc.close();
+        this.pc = null;
+      }
+      this.offerData = null;
+      this.sessionUrl = null;
+      this._sessionUUID = null;
+      this.queuedCandidates = [];
+      if (staleSessionUrl) {
+        fetch(staleSessionUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+      }
+      if (this.restartTimeout !== null) {
+        clearTimeout(this.restartTimeout);
+        this.restartTimeout = null;
+      }
+      this.restartTimeout = window.setTimeout(() => {
+        this.restartTimeout = null;
+        if (this.state !== 'restarting') return;
+        this.state = 'running';
+        this.#start();
+      }, 0);
+    };
+    if (detachResult && typeof detachResult.then === 'function') {
+      Promise.resolve(detachResult).then(finishRestart, finishRestart);
+    } else {
+      finishRestart();
+    }
     return true;
   }
 

@@ -12,11 +12,12 @@ function fixture() {
     let id = 0;
     const schedule = (callback, delay) => { timers.set(++id, { callback, delay }); return id; };
     const clear = key => timers.delete(key);
+    const sent = [];
     class Socket {
         static OPEN = 1;
         constructor(url) { this.url = url; sockets.push(this); }
         open() { this.readyState = 1; this.onopen(); }
-        send() {}
+        send(data) { sent.push(JSON.parse(data)); }
         receive(type, data) { this.onmessage({ data: JSON.stringify({ type, data }) }); }
         close() { this.readyState = 3; this.onclose?.({ code: 1006 }); }
     }
@@ -24,6 +25,7 @@ function fixture() {
     const end = sdk.indexOf('const STREAM_GONE_MAX_404', start);
     const Client = runInNewContext(sdk.slice(start, end) + '\nMMXControlClient;', {
         URL, WebSocket: Socket, Date: { now: () => time },
+        crypto: { randomUUID: () => 'test-id' },
         setTimeout: schedule, setInterval: schedule, clearTimeout: clear, clearInterval: clear,
         jitteredDelay: ms => ms, playbackDebugLog() {}, console: { warn() {}, error() {} },
     });
@@ -31,7 +33,7 @@ function fixture() {
     const client = new Client('https://[2001:db8::1]:8443/app/stream/whep', 'one', {
         onConnected: () => events.push('connected'), onDisconnected: () => events.push('disconnected'),
     });
-    return { client, sockets, events, timers, advance(ms) { time += ms; }, fire(delay) {
+    return { client, sockets, sent, events, timers, advance(ms) { time += ms; }, fire(delay) {
         const entry = [...timers].find(([, timer]) => timer.delay === delay);
         assert.ok(entry, `missing timer ${delay}`);
         timers.delete(entry[0]);
@@ -64,6 +66,36 @@ test('failed reconnects do not give up and a fresh track snapshot restores readi
     f.client.close();
     assert.equal(f.timers.size, 0);
     assert.equal(f.events.filter(event => event === 'connected').length, 2);
+});
+
+test('ice renegotiation reuses the control socket via detach and attach', async () => {
+    const f = fixture();
+    const first = f.sockets[0];
+    first.open();
+    first.receive('TRACKS_INFO', { tracks: [], active_track_id: 1 });
+    assert.equal(f.client.ready, true);
+
+    const detached = f.client.detach();
+    assert.equal(f.sent.at(-1).type, 'DETACH_SESSION');
+    first.receive('DETACHED', {});
+    await detached;
+
+    const rebound = [];
+    f.client.rebind('https://[2001:db8::1]:8443/app/stream/whep?initialHeight=360', 'two', {
+        onConnected: () => rebound.push('connected'),
+        onTracksInfo: () => rebound.push('tracks'),
+    });
+    assert.equal(f.sockets.length, 1);
+    assert.equal(f.sent.at(-1).type, 'ATTACH_SESSION');
+    assert.equal(f.sent.at(-1).data.session_id, 'two');
+    assert.match(f.client.wsUrl, /session_id=two/);
+    assert.equal(f.client.ready, false);
+
+    first.receive('TRACKS_INFO', { tracks: [], active_track_id: 2 });
+    assert.equal(f.client.ready, true);
+    assert.deepEqual(rebound, ['connected', 'tracks']);
+    assert.equal(f.sockets.length, 1);
+    assert.equal(f.client.ws, first);
 });
 
 test('a silent handshake or half-open control socket is retried', () => {
