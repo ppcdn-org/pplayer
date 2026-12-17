@@ -408,9 +408,10 @@ test('a trial ICE handshake timeout invokes rollback before scheduling the next 
     assert.equal(reader.state, 'restarting');
 });
 
-test('a failed platform peer retries with the layer protocol and retires its old control session', async () => {
+test('a failed platform peer falls back from its layer transport and retires its old control session', async () => {
     for (const transport of ['tcp', 'udp']) {
         const ended = [];
+        const fallback = transport === 'tcp' ? 'udp' : 'tcp';
         const { reader, timers } = await connectReader(undefined, {
             config: { platform: true, transport, layerIcePreference: transport, onSessionEnd: id => ended.push(id) },
             candidates: { tcp: 1, udp: 1 },
@@ -418,16 +419,34 @@ test('a failed platform peer retries with the layer protocol and retires its old
         const pc = reader.pc;
         pc.connectionState = 'failed';
         pc.onconnectionstatechange();
-        assert.equal(reader.forceTcp, transport === 'tcp');
+        assert.equal(reader.forceTcp, fallback === 'tcp');
         assert.equal(reader.state, 'restarting');
         assert.deepEqual(ended, ['test']);
         [...timers.values()].find(timer => timer.delay === 2000).callback();
         await new Promise(setImmediate);
-        assert.equal(reader.forceTcp, transport === 'tcp');
+        assert.equal(reader.forceTcp, fallback === 'tcp');
         assert.notEqual(reader.pc, pc);
-        pc.onconnectionstatechange();
-        assert.equal(reader.state, 'running');
+        const fallbackPc = reader.pc;
+        fallbackPc.connectionState = 'failed';
+        fallbackPc.onconnectionstatechange();
+        assert.equal(reader.forceTcp, fallback === 'tcp');
+        assert.equal(reader.state, 'restarting');
     }
+});
+
+test('a WHEP session that never connects times out and falls back transport', async () => {
+    const ended = [];
+    const { reader, timers } = await connectReader(undefined, {
+        config: { platform: true, transport: 'udp', layerIcePreference: 'udp', onSessionEnd: id => ended.push(id) },
+        candidates: { tcp: 1, udp: 1 },
+    });
+    assert.equal(reader.forceTcp, false);
+    const timeout = [...timers.values()].find(timer => timer.delay === 8000);
+    assert.ok(timeout);
+    timeout.callback();
+    assert.equal(reader.forceTcp, true);
+    assert.equal(reader.state, 'restarting');
+    assert.deepEqual(ended, ['test']);
 });
 
 test('a mismatched SDP answer does not silently substitute the other protocol', async () => {

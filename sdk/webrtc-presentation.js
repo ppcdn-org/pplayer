@@ -6,12 +6,14 @@ window.WebRtcPresentation = (() => {
     const DISPLAY_CLOCK_TOLERANCE_MS = 1;
     let active = null;
 
-    function attach(video) {
-        if (!video?.parentElement || typeof MediaStreamTrackProcessor !== 'function') return;
+    function attach(video, attachOptions = {}) {
+        if (!video?.parentElement) return;
         if (active?.video === video) {
+            active.configure(attachOptions);
             active.sync();
             return;
         }
+        if (typeof MediaStreamTrackProcessor !== 'function') return;
         detach();
 
         const canvas = document.createElement('canvas');
@@ -33,6 +35,26 @@ window.WebRtcPresentation = (() => {
         let lastTimestamp = null;
         let width = 0;
         let height = 0;
+        let forced = false;
+        let unavailableNotified = false;
+        let onUnavailable = typeof attachOptions.onCanvasUnavailable === 'function'
+            ? attachOptions.onCanvasUnavailable : null;
+
+        function notifyUnavailable(error) {
+            if (!forced || unavailableNotified) return;
+            unavailableNotified = true;
+            try {
+                if (onUnavailable) onUnavailable(error);
+            } catch {
+                // The caller's recovery UI is best-effort.
+            }
+        }
+
+        function canRender() {
+            const stream = video.srcObject;
+            const track = stream?.getVideoTracks?.()[0];
+            return !!(track && track.readyState !== 'ended' && track !== unsupportedTrack);
+        }
 
         function clearQueue() {
             for (const sample of queue) sample.frame.close();
@@ -55,7 +77,9 @@ window.WebRtcPresentation = (() => {
             const stream = video.srcObject;
             // With audio present, keep both tracks in native WebRTC playout.
             // The independent canvas queue would put video on a second clock.
-            if (stream?.getAudioTracks?.().length) return null;
+            // Forced canvas mode has no native playout to stay in sync with,
+            // so it renders the video track even while audio is silent.
+            if (!forced && stream?.getAudioTracks?.().length) return null;
             return stream?.getVideoTracks?.()[0];
         }
 
@@ -65,7 +89,8 @@ window.WebRtcPresentation = (() => {
 
         function render(now) {
             animation = null;
-            if (!input || document.hidden || video.paused || currentTrack() !== input.track) {
+            if (!input || document.hidden || (!forced && video.paused) ||
+                currentTrack() !== input.track) {
                 sync();
                 return;
             }
@@ -90,6 +115,7 @@ window.WebRtcPresentation = (() => {
                         unsupportedTrack = input.track;
                         stopInput();
                         console.warn('[RTC-Render] Canvas presentation failed, using native video:', error);
+                        notifyUnavailable(error);
                     } finally {
                         frame.close();
                     }
@@ -104,7 +130,8 @@ window.WebRtcPresentation = (() => {
                     const result = await source.reader.read();
                     if (result.done) break;
                     const frame = result.value;
-                    if (input !== source || document.hidden || video.paused || currentTrack() !== source.track) {
+                    if (input !== source || document.hidden || (!forced && video.paused) ||
+                        currentTrack() !== source.track) {
                         frame.close();
                         if (input === source) sync();
                         continue;
@@ -121,7 +148,10 @@ window.WebRtcPresentation = (() => {
                     schedule();
                 }
             } catch (error) {
-                if (input === source) console.warn('[RTC-Render] Decoded-frame reader failed, using native video:', error);
+                if (input === source) {
+                    console.warn('[RTC-Render] Decoded-frame reader failed, using native video:', error);
+                    notifyUnavailable(error);
+                }
             } finally {
                 if (input === source) {
                     unsupportedTrack = source.track;
@@ -145,9 +175,10 @@ window.WebRtcPresentation = (() => {
                 }
             }
             const track = currentTrack();
-            if (track === input?.track && !document.hidden && !video.paused && track?.readyState !== 'ended') return;
+            const shouldRender = forced || !video.paused;
+            if (track === input?.track && !document.hidden && shouldRender && track?.readyState !== 'ended') return;
             stopInput();
-            if (!track || document.hidden || video.paused || track.readyState === 'ended' || track === unsupportedTrack) return;
+            if (!track || document.hidden || !shouldRender || track.readyState === 'ended' || track === unsupportedTrack) return;
             context ??= canvas.getContext('2d', { alpha: false });
             if (!context) return;
             try {
@@ -157,7 +188,28 @@ window.WebRtcPresentation = (() => {
             } catch (error) {
                 unsupportedTrack = track;
                 console.warn('[RTC-Render] Decoded-frame access unavailable, using native video:', error);
+                notifyUnavailable(error);
             }
+        }
+
+        function configure(nextOptions = {}) {
+            if (typeof nextOptions.onCanvasUnavailable === 'function') {
+                onUnavailable = nextOptions.onCanvasUnavailable;
+            }
+        }
+
+        function setForced(value) {
+            const next = !!value;
+            if (forced !== next) {
+                forced = next;
+                if (next) unavailableNotified = false;
+            }
+            sync();
+            return forced && canRender();
+        }
+
+        function isForced() {
+            return forced;
         }
 
         function destroy() {
@@ -171,7 +223,7 @@ window.WebRtcPresentation = (() => {
             video.addEventListener(event, sync, options);
         }
         document.addEventListener('visibilitychange', sync, options);
-        active = { video, canvas, sync, destroy };
+        active = { video, canvas, sync, configure, setForced, isForced, destroy };
         sync();
     }
 
@@ -181,10 +233,31 @@ window.WebRtcPresentation = (() => {
         active = null;
     }
 
+    function forceCanvas(video) {
+        if (!active || (video && active.video !== video)) {
+            if (video) attach(video);
+        }
+        if (!active || (video && active.video !== video)) return false;
+        return active.setForced(true);
+    }
+
+    function releaseCanvas(video) {
+        if (!active || (video && active.video !== video)) return false;
+        return active.setForced(false);
+    }
+
+    function isCanvasForced(video) {
+        if (!active || (video && active.video !== video)) return false;
+        return active.isForced();
+    }
+
     function fullscreen() {
         const canvas = active?.canvas;
         if (canvas && !canvas.hidden) return canvas.parentElement?.requestFullscreen?.();
     }
 
-    return { attach, detach, fullscreen };
+    return {
+        attach, detach, fullscreen,
+        forceCanvas, releaseCanvas, isCanvasForced,
+    };
 })();

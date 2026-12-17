@@ -13,7 +13,7 @@ const pauseEnd = sdk.indexOf('// Keep the shared media element', pauseStart);
 const pauseCode = sdk.slice(pauseStart, pauseEnd);
 assert.ok(pauseStart >= 0 && pauseEnd > pauseStart);
 
-function fixture() {
+function fixture({ withCanvasFallback = false } = {}) {
     let now = 10_000;
     let nextId = 0;
     let playCalls = 0;
@@ -21,6 +21,9 @@ function fixture() {
     let startStreamCalls = 0;
     let peerState = 'connected';
     let overlay = null;
+    let canvasForces = 0;
+    let canvasReleases = 0;
+    let canvasAvailable = true;
     const timers = new Map();
     const listeners = new Map();
 
@@ -77,6 +80,12 @@ function fixture() {
         addEventListener(type, callback) { add(document, type, callback); },
     };
     const window = { addEventListener(type, callback) { add(window, type, callback); } };
+    if (withCanvasFallback) {
+        window.WebRtcPresentation = {
+            forceCanvas() { canvasForces++; return canvasAvailable; },
+            releaseCanvas() { canvasReleases++; return false; },
+        };
+    }
     const sandbox = {
         Date: class extends Date { static now() { return now; } },
         Promise,
@@ -119,9 +128,12 @@ function fixture() {
         get playCalls() { return playCalls; },
         get startStreamCalls() { return startStreamCalls; },
         get overlay() { return overlay; },
+        get canvasForces() { return canvasForces; },
+        get canvasReleases() { return canvasReleases; },
         get timers() { return timers; },
         rejectNext(name) { rejectPlay = name; },
         allowPlay() { rejectPlay = null; },
+        setCanvasAvailable(value) { canvasAvailable = value; },
         setPeerState(state) { peerState = state; },
         advance(ms) { now += ms; },
         emitDocument(type, event) { emit(document, type, event); },
@@ -237,6 +249,40 @@ test('a pause triggered by a tap on native video controls stays paused', async (
     f.emitVideo('pause');
     await settle();
     assert.equal(f.playCalls, 1);
+});
+
+test('blocked play renders on canvas instead of retrying when available', async () => {
+    const f = fixture({ withCanvasFallback: true });
+    f.rejectNext('NotAllowedError');
+    f.video.paused = true;
+    f.emitVideo('pause');
+    await settle();
+    assert.equal(f.playCalls, 1);
+    assert.equal(f.canvasForces, 1);
+    assert.equal(f.timers.size, 0);
+    assert.equal(f.overlay, null);
+
+    f.allowPlay();
+    f.emitDocument('touchend', { target: { closest: () => null } });
+    await settle();
+    assert.equal(f.playCalls, 2);
+    assert.equal(f.video.paused, false);
+    assert.equal(f.canvasReleases, 1);
+    assert.equal(f.overlay, null);
+});
+
+test('blocked play falls back to the tap overlay when canvas cannot render', async () => {
+    const f = fixture({ withCanvasFallback: true });
+    f.setCanvasAvailable(false);
+    f.rejectNext('NotAllowedError');
+    f.video.paused = true;
+    f.emitVideo('pause');
+    await settle();
+    assert.equal(f.playCalls, 1);
+    assert.equal(f.canvasForces, 1);
+    assert.ok(f.overlay);
+    assert.equal(f.overlay.hidden, false);
+    assert.equal([...f.timers.values()][0].delay, 300);
 });
 
 test('a NotAllowedError shows a tap-to-play overlay whose click resumes playback', async () => {

@@ -5,12 +5,13 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../sdk/webrtc-presentation.js', import.meta.url), 'utf8');
 
-function openPresentation({ withAudio = false } = {}) {
+function openPresentation({ withAudio = false, processorError = false } = {}) {
     let now = 0;
     let nextAnimation = 0;
     const animations = new Map();
     const processors = [];
     const painted = [];
+    const unavailable = [];
     const canvas = {
         getContext: () => ({ drawImage: frame => painted.push({ id: frame.id, now }) }),
         setAttribute() {},
@@ -40,6 +41,7 @@ function openPresentation({ withAudio = false } = {}) {
         cancelAnimationFrame: id => animations.delete(id),
         MediaStreamTrackProcessor: class {
             constructor({ track }) {
+                if (processorError) throw new Error('track processor unavailable');
                 const processor = { track, cancelled: false };
                 this.readable = new ReadableStream({
                     start(controller) { processor.controller = controller; },
@@ -50,9 +52,11 @@ function openPresentation({ withAudio = false } = {}) {
         },
     });
     const presentation = window.WebRtcPresentation;
-    presentation.attach(video);
+    presentation.attach(video, {
+        onCanvasUnavailable: error => unavailable.push(error),
+    });
     return {
-        canvas, painted, processors, presentation, video,
+        canvas, painted, processors, presentation, video, unavailable,
         setHidden(hidden) {
             document.hidden = hidden;
             document.dispatchEvent(new Event('visibilitychange'));
@@ -119,6 +123,38 @@ test('WebRTC with an audio track uses native synchronous playback regardless of 
     playback.presentation.detach();
     playback.setAudio(false);
     assert.equal(playback.processors.length, 1);
+});
+
+test('forced canvas presentation renders while native playback is paused, even with audio', async () => {
+    const playback = openPresentation({ withAudio: true });
+    assert.equal(playback.processors.length, 0);
+    playback.video.paused = true;
+
+    assert.equal(playback.presentation.forceCanvas(playback.video), true);
+    assert.equal(playback.presentation.isCanvasForced(playback.video), true);
+    assert.equal(playback.processors.length, 1);
+
+    const frame = await playback.push(1);
+    playback.tick(67);
+    assert.equal(frame.closed, true);
+    assert.equal(playback.canvas.hidden, false);
+    assert.deepEqual(playback.painted.map(sample => sample.id), [1]);
+
+    assert.equal(playback.presentation.releaseCanvas(playback.video), false);
+    assert.equal(playback.presentation.isCanvasForced(playback.video), false);
+    assert.equal(playback.processors[0].cancelled, true);
+    assert.equal(playback.canvas.hidden, true);
+    playback.tick(200);
+    assert.deepEqual(playback.painted.map(sample => sample.id), [1]);
+    playback.presentation.detach();
+});
+
+test('a forced canvas fallback reports when decoded-frame access is unavailable', () => {
+    const playback = openPresentation({ withAudio: true, processorError: true });
+    playback.video.paused = true;
+    assert.equal(playback.presentation.forceCanvas(playback.video), false);
+    assert.equal(playback.unavailable.length, 1);
+    playback.presentation.detach();
 });
 
 test('WebRTC presentation bounds its queue and releases frames on hide, track change and stop', async () => {
