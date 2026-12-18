@@ -104,6 +104,27 @@ test('an upgrade trial across transport renegotiation confirms instead of rollin
     assert.equal(f.abr.lastDecision, 'upgrade_confirmed');
 });
 
+test('1080p to 1440p requires 120 healthy seconds and 120s average FPS >= 28', () => {
+    const f = fixture(1);
+    f.hold(120);
+    assert.ok(!f.abr.upgradeTrial);
+    assert.equal(f.abr.lastReason, 'observing_ultra_hd_stability');
+    assert.equal(f.tick().targetTrackId, 0);
+});
+
+test('1080p to 1440p stays blocked when the 120s average FPS is below 28', () => {
+    const f = fixture(1);
+    const slow = { fps: 27, statsFps: 27 };
+    f.hold(120, slow);
+    assert.equal(f.tick(slow), null);
+    assert.equal(f.abr.lastReason, 'ultra_hd_fps_below_target');
+
+    // Recover to 30 FPS; the rolling 120s average must reach 28 first.
+    f.hold(39);
+    assert.equal(f.abr.lastReason, 'ultra_hd_fps_below_target');
+    assert.equal(f.tick().targetTrackId, 0);
+});
+
 test('a missed switch ACK or a missing first frame rolls back', () => {
     for (const acknowledged of [false, true]) {
         const f = fixture();
