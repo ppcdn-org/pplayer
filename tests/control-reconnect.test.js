@@ -98,6 +98,36 @@ test('ice renegotiation reuses the control socket via detach and attach', async 
     assert.equal(f.client.ws, first);
 });
 
+test('a detached control socket suppresses commands and reports until the new session attaches', async () => {
+    const f = fixture();
+    const first = f.sockets[0];
+    first.open();
+    first.receive('TRACKS_INFO', { tracks: [], active_track_id: 1 });
+
+    const detached = f.client.detach();
+    assert.equal(f.client.ready, false);
+    const beforeDetach = f.sent.length;
+    f.client.selectLayer(2, 'manual');
+    f.client.setABRMode(true);
+    f.client.setMediaState({ video: 'resumed' });
+    f.client.sendLatencyReport({ fps: 30 });
+    assert.equal(f.sent.length, beforeDetach);
+
+    first.receive('DETACHED', {});
+    await detached;
+    f.client.rebind('https://[2001:db8::1]:8443/app/stream/whep?initialHeight=720', 'two', {});
+    assert.equal(f.sent.at(-1).type, 'ATTACH_SESSION');
+    const afterAttach = f.sent.length;
+    f.client.selectLayer(2, 'manual');
+    f.client.sendLatencyReport({ fps: 30 });
+    assert.equal(f.sent.length, afterAttach);
+
+    first.receive('TRACKS_INFO', { tracks: [], active_track_id: 2 });
+    assert.equal(f.client.ready, true);
+    f.client.sendLatencyReport({ fps: 30 });
+    assert.equal(f.sent.at(-1).type, 'LATENCY_REPORT');
+});
+
 test('a silent handshake or half-open control socket is retried', () => {
     const f = fixture();
     f.fire(15000);

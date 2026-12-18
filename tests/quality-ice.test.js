@@ -162,6 +162,13 @@ test('audio-only moves from TCP to UDP and shares UDP with low video', () => {
     assert.deepEqual(attempts, [['tcp', 720], ['udp', 360]]);
 });
 
+test('transport renegotiation reuses the ABR session instead of resetting warmup', () => {
+    const source = readSection('function initControlClient(', '// ✅ NEW: Handle video resume');
+    assert.match(source, /const reuseControl = /);
+    assert.match(source, /if \(!reuseControl\) \{[\s\S]*?abrEngine\.beginSession\(\)/);
+    assert.match(source, /if \(reuseControl\) \{[\s\S]*?controlClient\.rebind\(/);
+});
+
 test('an Edge switch to 360p restarts over UDP without a client downgrade request', () => {
     const { pick, attempts, reader } = switchPolicy();
     reader.layerIcePreference = 'tcp';

@@ -88,6 +88,22 @@ test('25 healthy seconds start a trial and 15 seconds confirm it, independent of
     assert.equal(f.abr.lastDecision, 'upgrade_confirmed');
 });
 
+test('an upgrade trial across transport renegotiation confirms instead of rolling back', () => {
+    const f = fixture(3);
+    f.hold(25);
+    assert.equal(f.tick().targetTrackId, 2);
+    const trial = f.abr.upgradeTrial;
+    assert.ok(trial);
+
+    // The same ABR session adopts the target from the replacement WHEP session.
+    f.abr.setTracks(tracks, 2);
+    f.abr.upgradeTrial = { ...trial, confirmedAt: f.now() };
+    f.hold(14);
+    assert.ok(f.abr.upgradeTrial);
+    assert.equal(f.tick(), null);
+    assert.equal(f.abr.lastDecision, 'upgrade_confirmed');
+});
+
 test('a missed switch ACK or a missing first frame rolls back', () => {
     for (const acknowledged of [false, true]) {
         const f = fixture();

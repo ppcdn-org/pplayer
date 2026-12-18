@@ -4090,13 +4090,19 @@ function initControlClient(whepUrl, sessionId) {
     // The client owns reconnects for this WHEP session, including when a P2P
     // trial re-selects the same edge leg.
     if (controlClient?.sessionId === sessionId) return;
-    // New WHEP session (including a reconnect after the link dropped): the
-    // previous session's active layer / pending switch no longer apply. Without
-    // this, a reconnect that starts at 720p kept the old "current = 360p"
-    // bookkeeping and ABR never issued the 720p -> 360p downgrade again.
-    pendingAbrTelemetry = null;
-    if (abrEngine && typeof abrEngine.beginSession === 'function') {
-        abrEngine.beginSession();
+    const reuseControl = !!(controlClient &&
+        typeof controlClient.canReuseFor === 'function' &&
+        controlClient.canReuseFor(whepUrl));
+    if (!reuseControl) {
+        // New WHEP session (including a reconnect after the link dropped): the
+        // previous session's active layer / pending switch no longer apply.
+        // An ICE transport renegotiation is the same ABR session, though: its
+        // control socket is reused and resetting the warmup clock here made a
+        // restored upgrade trial roll back on the first post-warmup sample.
+        pendingAbrTelemetry = null;
+        if (abrEngine && typeof abrEngine.beginSession === 'function') {
+            abrEngine.beginSession();
+        }
     }
     const trace = startupTrace;
     const callbacks = {
@@ -4288,7 +4294,7 @@ function initControlClient(whepUrl, sessionId) {
             }
         }
     };
-    if (controlClient && controlClient.canReuseFor(whepUrl)) {
+    if (reuseControl) {
         startupMark('control-ws-attach', '', trace, 'pc-connected');
         controlClient.rebind(whepUrl, sessionId, callbacks);
         return;
@@ -5850,6 +5856,7 @@ class MMXControlClient {
         this.reconnectDelay = CONTROL_WS_RETRY_BASE_MS;
         this.lastMessageAt = 0;
         this.pendingDetach = null;
+        this.detached = false;
         this.pathName = '';
         this.wsHost = '';
         this.wsProtocol = 'ws:';
@@ -5916,6 +5923,7 @@ class MMXControlClient {
             this.reconnectTimer = null;
         }
         this.ready = false;
+        this.detached = true;
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
             const ws = this.ws;
             try {
@@ -5943,7 +5951,10 @@ class MMXControlClient {
     }
 
     detach() {
-        if (this.isIntentionalClose || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        if (this.isIntentionalClose) return Promise.resolve();
+        this.ready = false;
+        this.detached = true;
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
             return Promise.resolve();
         }
         return new Promise((resolve) => {
@@ -6042,6 +6053,7 @@ class MMXControlClient {
                 this.tracks = tracks;
                 if (!this.ready) {
                     this.ready = true;
+                    this.detached = false;
                     clearTimeout(this.handshakeTimer);
                     this.reconnectDelay = CONTROL_WS_RETRY_BASE_MS;
                     this.callbacks.onConnected?.();
@@ -6115,6 +6127,10 @@ class MMXControlClient {
     }
 
     selectLayer(trackId, reason = 'manual') {
+        if (this.detached) {
+            playbackDebugLog(`[WS] Cannot switch layer while detached: id=${trackId} reason=${reason}`);
+            return;
+        }
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
             console.warn('[WS] Cannot switch layer: WebSocket not connected');
             return;
@@ -6136,8 +6152,8 @@ class MMXControlClient {
 
     // Synchronizes the viewer's auto/manual mode with the control socket.
     setABRMode(auto) {
-        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-            console.warn('[WS] Cannot set ABR mode: WebSocket not connected');
+        if (this.detached || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            if (!this.detached) console.warn('[WS] Cannot set ABR mode: WebSocket not connected');
             return false;
         }
         this.ws.send(JSON.stringify({
@@ -6151,7 +6167,7 @@ class MMXControlClient {
     }
 
     setMediaState(state) {
-        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+        if (this.detached || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
         this.ws.send(JSON.stringify({
             msg_id: crypto.randomUUID(),
             type: 'SET_MEDIA_STATE',
@@ -6162,7 +6178,7 @@ class MMXControlClient {
     }
 
     sendLatencyReport(stats) {
-        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        if (this.detached || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
         
         const msg = {
             type: 'LATENCY_REPORT',
