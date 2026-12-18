@@ -2163,7 +2163,7 @@ video.addEventListener('resize', () => {
         abrEngine.notifyLayerRendered();
     }
     const msg = `[Video] Resolution Changed: ${w}x${h}${elapsed}`;
-    playbackDebugLog(msg);
+    console.log(`%c${msg}`, 'color:#000;background:#fff;font-weight:700;padding:1px 3px;');
     // showToast(msg);
 });
 
