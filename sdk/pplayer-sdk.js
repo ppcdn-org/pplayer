@@ -222,6 +222,9 @@ class PPPlayer {
     if (typeof this.options.onPlaybackLag === 'function') {
       this.api.onPlaybackLag = this.options.onPlaybackLag;
     }
+    if (typeof this.options.onRecoveryFailure === 'function') {
+      this.api.onRecoveryFailure = this.options.onRecoveryFailure;
+    }
     if (typeof this.options.onPlaySessionStart === 'function') {
       this.api.onPlaySessionStart = this.options.onPlaySessionStart;
     }
@@ -3836,6 +3839,16 @@ async function startFromPpcenter(playConfig, generation) {
             clearViewerTokenCache(playConfig.ppcenter, playConfig.appId, playConfig.streamName);
         }
         console.error('Play request failed:', error);
+        // A lifecycle restart happens after playback already succeeded. Do not
+        // leave the outer player believing PPCDN is still healthy when the
+        // control plane/DNS is unavailable and this restart cannot even mint a
+        // new edge session. The wrapper escalates this to CDN failover.
+        if (typeof window.pplayer?.onRecoveryFailure === 'function' &&
+            error?.name !== 'AbortError' && isCurrent()) {
+            try { window.pplayer.onRecoveryFailure(error); } catch (callbackError) {
+                console.warn('[pplayer] recovery failure callback failed:', callbackError);
+            }
+        }
         statsContainer.innerHTML = `<div style="color: red; text-align: center;">Error: ${error.message}</div>`;
         reportPlayOutcome(playConfig, 'edge', { isOK: false, reason: error.message });
     } finally {
