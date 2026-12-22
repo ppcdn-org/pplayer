@@ -2350,6 +2350,18 @@ function setPlaybackBlocked(blocked) {
     }
 }
 
+function muteForPageAutoplayRecovery(reason) {
+    if (typeof window === 'undefined' ||
+        typeof window.mutePlayerForAutoplay !== 'function') return false;
+    return !!window.mutePlayerForAutoplay(reason);
+}
+
+function restorePageAutoplaySound(reason, fromGesture = false) {
+    if (typeof window === 'undefined' ||
+        typeof window.restoreAutoplayMutedPreference !== 'function') return false;
+    return !!window.restoreAutoplayMutedPreference(reason, fromGesture);
+}
+
 function markIntentionalVideoPause() {
     autoResumeSuppressedUntil = Date.now() + AUTO_RESUME_INTENT_GUARD_MS;
     cancelAutoResume();
@@ -2418,6 +2430,7 @@ function attemptAutoResume(fromGesture = false) {
     Promise.resolve(pending).then(() => {
         if (!video.paused) {
             console.log(`[Video] Playback resumed automatically (attempt ${attempt})`);
+            restorePageAutoplaySound('PPCDN playback resumed', fromGesture);
             cancelAutoResume();
         }
     }).catch((err) => {
@@ -2425,6 +2438,26 @@ function attemptAutoResume(fromGesture = false) {
         autoResumePending = true;
         const reason = err && err.name ? err.name : String(err);
         if (reason === 'NotAllowedError') {
+            // iOS can reject a later play() even though the video was already
+            // visible and rendering. Do not turn that transient audio-policy
+            // failure into the Tap-to-play overlay. Temporarily mute the page
+            // preference, retry the media element, then restore sound after
+            // the native playback is running. Explicit/user mutes are not
+            // tracked by mutePlayerForAutoplay and therefore remain muted.
+            if (video.muted || muteForPageAutoplayRecovery('PPCDN autoplay resume')) {
+                autoResumePending = true;
+                autoResumeAttempts = 0;
+                Promise.resolve(video.play()).then(() => {
+                    if (!video.paused) {
+                        restorePageAutoplaySound('PPCDN muted retry', fromGesture);
+                        cancelAutoResume();
+                    }
+                }).catch(() => {
+                    setPlaybackBlocked(false);
+                    scheduleAutoResume(AUTO_RESUME_RETRY_DELAYS_MS[0]);
+                });
+                return;
+            }
             if (!autoResumeCanvasFallback &&
                 typeof window !== 'undefined' &&
                 window.WebRtcPresentation?.forceCanvas?.(video)) {
@@ -2543,6 +2576,7 @@ if (video) {
     const onPlaybackStarted = () => {
         autoResumeUserPaused = false;
         autoResumeSuppressedUntil = 0;
+        restorePageAutoplaySound('PPCDN playback started');
         cancelAutoResume();
         setPlaybackBlocked(false);
     };
@@ -2968,6 +3002,7 @@ function negotiateAndConnect(generation, url, codecType, platform) {
             transportTrial: race ? transport : null,
             comparedTransports: Boolean(race),
             rememberTransport: platform && !race,
+            retryPause: 100,
             onSessionEnd: (sessionId, renegotiating = false) => {
                 if (isActive() && sessionId && controlClient?.sessionId === sessionId) {
                     if (leg.layerIcePreference === 'udp' && !leg.pendingLayerAfterTransportSwitch &&
@@ -6253,7 +6288,12 @@ const ICE_SERVER_CACHE_TTL_MS = 5 * 60 * 1000;
 const iceServerCache = new Map();
 class MediaMTXWebRTCReader {
   constructor(conf) {
-    this.retryPause = Number(conf.retryPause) > 0 ? Number(conf.retryPause) : 2000;
+    // A dropped peer is a media outage, not a user stop. Reconnect quickly so
+    // the SDK does not leave the player stalled behind its old 2s retry delay.
+    // Keep a small non-zero delay to let the failed PeerConnection and WHEP
+    // DELETE settle before creating the replacement session.
+    this.retryPause = Number.isFinite(Number(conf.retryPause)) && Number(conf.retryPause) >= 0
+      ? Math.min(1000, Number(conf.retryPause)) : 2000;
     this.conf = conf;
     this.state = 'getting_codecs';
     this.restartTimeout = null;
@@ -6990,6 +7030,10 @@ const ABR_CFG = {
     FPS_LOW_RATIO: 0.75,
     FPS_DOWNGRADE_THRESHOLD: 24,
     FPS_DOWNGRADE_SECONDS: 3,
+    // Give a newly selected layer time to receive a keyframe and settle before
+    // allowing another ordinary bandwidth downgrade. Without this guard, one
+    // short network burst can walk 1080p -> 720p -> 360p in quick succession.
+    DOWNGRADE_COOLDOWN_MS: 8000,
     HEAVY_STALL_SECONDS: 5,
     SOURCE_FPS_MIN: 10,
     // Receiving video bytes but decoding no frames at all is a hard decode
@@ -7375,7 +7419,7 @@ class ABREngine {
 
     issueSwitch(target, reason, now) {
         if (target === this.currentTrackId && reason !== 'upgrade_rollback') {
-            this.lastDecision = 'hold';
+    this.lastDecision = 'hold';
             return null;
         }
         const fromIndex = this.ladderIndex(this.currentTrackId);
@@ -7643,6 +7687,7 @@ class ABREngine {
         const heavyStall = this.severeSeconds > ABR_CFG.HEAVY_STALL_SECONDS ||
             Math.min(s.freezeSeconds || 0, (now - this.layerSettledAt) / 1000) > ABR_CFG.HEAVY_STALL_SECONDS;
         const mediaBad = this.lowFpsSeconds >= ABR_CFG.FPS_DOWNGRADE_SECONDS;
+        const downgradeCooldown = now - this.layerSettledAt < ABR_CFG.DOWNGRADE_COOLDOWN_MS;
         if (this.upgradeTrial) {
             // An upgrade trial on a link that is already this slow cannot be
             // confirmed; return to the exact pre-trial layer and back off.
@@ -7666,7 +7711,10 @@ class ABREngine {
             // Give each trial its own observation period before another step.
             return null;
         }
-        if (mediaBad || heavyStall) {
+        // A severe freeze still falls through immediately, but ordinary low
+        // FPS waits for the new layer to settle. This prevents a transient
+        // network burst from cascading through multiple layers.
+        if (heavyStall || (mediaBad && !downgradeCooldown)) {
             if (activeIndex > 0) {
                 const target = this.videoTrackIds[heavyStall ? 0 : activeIndex - 1];
                 return this.issueSwitch(target, heavyStall ? 'heavy_stall' : downgradeReason, now);
