@@ -1350,6 +1350,9 @@ let edgeMediaAttachAllowed = false;
 let pendingEdgeMediaStream = null;
 let activePlayConfig = null;
 let playReportIpv4 = '';
+const PLAY_START_TIMEOUT_MS = 8000;
+let playStartTimeout = null;
+let playStartTimeoutToken = 0;
 
 function currentQualityLevel() {
     const h = (typeof video !== 'undefined' && video && video.videoHeight) || 0;
@@ -1363,6 +1366,7 @@ function currentQualityLevel() {
 function reportPlayOutcome(playConfig, path, { isOK = true, reason = '' } = {}) {
     if (playOutcomeReported || !playConfig) return;
     playOutcomeReported = true;
+    clearPlayStartTimeout();
     const headers = { 'Content-Type': 'application/json' };
     if (playConfig.txTime && playConfig.txSecret && playConfig.appId) {
         headers['Authorization'] = `Bearer ${playConfig.appId}:${playConfig.txTime}:${playConfig.txSecret}`;
@@ -1397,6 +1401,34 @@ function reportPlayOutcome(playConfig, path, { isOK = true, reason = '' } = {}) 
     if (isOK) {
         startPlaySession(playConfig, path, costTime);
     }
+}
+
+function clearPlayStartTimeout() {
+    playStartTimeoutToken++;
+    if (playStartTimeout !== null) {
+        clearTimeout(playStartTimeout);
+        playStartTimeout = null;
+    }
+}
+
+function notePlaybackConnectionHealthy() {
+    if (playOutcomeReported || firstFrameAt !== null || firstFrameDecoded) return;
+    if (playStartTimeout !== null) {
+        clearTimeout(playStartTimeout);
+        playStartTimeout = null;
+    }
+    const token = ++playStartTimeoutToken;
+    playStartTimeout = setTimeout(() => {
+        playStartTimeout = null;
+        if (token !== playStartTimeoutToken || playOutcomeReported ||
+            firstFrameAt !== null || firstFrameDecoded || autoResumeBlocked) return;
+        const pc = playbackPeer();
+        if (!pc || pc.connectionState !== 'connected') return;
+        reportPlayOutcome(activePlayConfig, activePlaybackPathName || 'edge', {
+            isOK: false,
+            reason: 'timeout: no video data',
+        });
+    }, PLAY_START_TIMEOUT_MS);
 }
 
 function reportFirstPresentedFrame(path) {
@@ -3063,6 +3095,7 @@ function negotiateAndConnect(generation, url, codecType, platform) {
             onPeerConnected: (pc) => {
                 if (race?.pending()) race.connected(transport, pc);
                 else if (race && isActive() && activePlaybackPath !== leg) promote();
+                if (!race?.pending() && isActive()) notePlaybackConnectionHealthy();
             },
             onTrack: (evt) => {
                 if (race?.pending() && !race.isChosen(transport)) tracks.push(evt);
@@ -3179,8 +3212,7 @@ function negotiateAndConnect(generation, url, codecType, platform) {
             }
 
             statsContainer.innerHTML = `<div style="color: red; text-align: center;">Error: ${err}</div>`;
-            // Report the failed connection (no frame ever arrived on this path).
-            reportPlayOutcome(activePlayConfig, activePlaybackPathName || 'edge', { isOK: false, reason: String(err) });
+            clearPlayStartTimeout();
     }
 
     function activate(reader) {
@@ -3427,6 +3459,7 @@ function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) 
     const open = () => {
         if (generation !== readerGeneration || reader !== activePlaybackPath) return;
         startupMark('pc-connected', '', trace);
+        notePlaybackConnectionHealthy();
         startupMark('selected-pair-check-start', '', trace);
         logSelectedCandidatePair(pc).then((selected) => {
             if (generation !== readerGeneration || reader !== activePlaybackPath || reader.pc !== pc) return;
@@ -3455,6 +3488,7 @@ function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) 
 }
 
 function resetSessionState() {
+    clearPlayStartTimeout();
     previousTrackType = null;
     currentMediaStream = null;
     lastDecodedVideoAt = 0;
@@ -3850,7 +3884,7 @@ async function startFromPpcenter(playConfig, generation) {
             }
         }
         statsContainer.innerHTML = `<div style="color: red; text-align: center;">Error: ${error.message}</div>`;
-        reportPlayOutcome(playConfig, 'edge', { isOK: false, reason: error.message });
+        clearPlayStartTimeout();
     } finally {
         if (playRequestAbortController === abortController) playRequestAbortController = null;
     }
@@ -3981,7 +4015,7 @@ function startP2PPlayback(decision, generation, playConfig) {
         activePlaybackPath = null;
         activePlaybackPathName = 'edge';
         // No report here: the edge first frame will report the success with a
-        // real costTime, or negotiateAndConnect's onError reports the failure.
+        // real costTime, or a healthy edge with no data will report the timeout.
         startDirectStream(decision.edgeStreamUrl, generation);
     };
     fallbackHeavyLagP2P = () => fallbackToEdge('video stalled after P2P disconnected');
@@ -4580,6 +4614,7 @@ function updateLayerSelectUI(tracks, activeId) {
 }
 
 function stopStream() {
+    clearPlayStartTimeout();
     cancelLifecycleProbe();
     setPlaybackBlocked(false);
     lastDecodedVideoAt = 0;
@@ -5311,6 +5346,7 @@ function closeWarmSession() {
 // only the cold start of a fresh WebRTC session pays the network's handshake
 // latency (roughly one second on IPv4 compared with sub-500ms on IPv6).
 function parkWarmSession() {
+    clearPlayStartTimeout();
     stopStartupMediaStats(startupTrace);
     if (streamParked) return true;
     if (!reader && !playbackRace && !activePlaybackPath) return false;
@@ -5451,6 +5487,7 @@ function tryReuseWarmSession(opts) {
     lastStats.timestamp = Date.now();
     statsInterval = setInterval(updateStats, 1000);
     armFirstVideoFrameCallback(generation);
+    if (playbackPeer()?.connectionState === 'connected') notePlaybackConnectionHealthy();
     return true;
 }
 
