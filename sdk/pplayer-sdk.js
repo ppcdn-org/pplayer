@@ -225,6 +225,9 @@ class PPPlayer {
     if (typeof this.options.onRecoveryFailure === 'function') {
       this.api.onRecoveryFailure = this.options.onRecoveryFailure;
     }
+    if (typeof this.options.onMediaFailure === 'function') {
+      this.api.onMediaFailure = this.options.onMediaFailure;
+    }
     if (typeof this.options.onPlaySessionStart === 'function') {
       this.api.onPlaySessionStart = this.options.onPlaySessionStart;
     }
@@ -3001,6 +3004,23 @@ function negotiateAndConnect(generation, url, codecType, platform) {
     }
     const race = platform && !rememberedTransport && !requestedTransport ? createEdgeTransportRace(url, generation) : null;
     edgeTransportRace = race;
+    let readerFailureCount = 0;
+    let readerFailureSince = 0;
+    const noteReaderFailure = (error) => {
+        const now = Date.now();
+        if (!readerFailureSince || now - readerFailureSince > 30000) {
+            readerFailureSince = now;
+            readerFailureCount = 0;
+        }
+        readerFailureCount++;
+        if (readerFailureCount >= 3) {
+            readerFailureCount = 0;
+            readerFailureSince = now;
+            try { window.pplayer?.onMediaFailure?.(error); } catch (callbackError) {
+                console.warn('[pplayer] onMediaFailure callback failed:', callbackError);
+            }
+        }
+    };
 
     const createReader = (transport) => {
         const peerNumber = trace ? ++trace.peerCount : 0;
@@ -3105,6 +3125,7 @@ function negotiateAndConnect(generation, url, codecType, platform) {
                 tracks.length = 0;
                 if (transport === 'udp' && httpStatus && race?.pending()) race.finish();
                 if (race?.pending() && race.failed(transport)) return;
+                noteReaderFailure(err);
                 if (isActive()) handleError(err, httpStatus);
             },
             onStreamUnavailable: (err) => {
@@ -3121,6 +3142,8 @@ function negotiateAndConnect(generation, url, codecType, platform) {
                 if (isActive()) handleEdgeAuthRejected(generation, err, platform);
             },
             onConnected: () => {
+                readerFailureCount = 0;
+                readerFailureSince = 0;
                 if (!race?.pending() && isActive()) promote();
             },
         });
@@ -5277,9 +5300,9 @@ function updateMediaState(state) {
         if (abrEngine.videoTrackIds.includes(abrEngine.currentTrackId)) lastVideoTrackId = abrEngine.currentTrackId;
         abrEngine.currentTrackId = abrEngine.audioTrackId;
         if (!abrEngine.isAutoMode) layerSelect.value = abrEngine.audioTrackId;
-    } else if (abrEngine.currentTrackId === abrEngine.audioTrackId && lastVideoTrackId !== null) {
+    } else if (abrEngine.currentTrackId === abrEngine.audioTrackId && lastVideoTrackId !== null &&
+        !abrEngine.audioOnlyAuto) {
         abrEngine.currentTrackId = lastVideoTrackId;
-        abrEngine.audioOnlyAuto = false;
         console.log(`[ABR] Media resumed; current layer -> ${lastVideoTrackId}`);
     }
     const audioOnly = abrEngine.currentTrackId === abrEngine.audioTrackId;
@@ -7096,6 +7119,12 @@ const ABR_CFG = {
     UPGRADE_TRIAL_FPS_TOLERANCE: 2,
     SOURCE_FPS_WINDOW_SECONDS: 5,
     UPGRADE_STABLE_MS: 25000,
+    // 360p -> 720p is the first useful recovery step after a downgrade. It
+    // may use a shorter healthy window, while the FPS/RTT/loss gates remain
+    // unchanged. Higher quality upgrades keep the normal conservative window.
+    LOW_VIDEO_UPGRADE_WARMUP_MS: 30000,
+    LOW_VIDEO_UPGRADE_STABLE_MS: 10000,
+    LOW_VIDEO_GOOD_MEDIA_CONFIRMATIONS: 3,
     UPGRADE_TRIAL_MS: 15000,
     ULTRA_HD_UPGRADE_STABLE_MS: 120000,
     ULTRA_HD_UPGRADE_MIN_FPS: 28,
@@ -7242,9 +7271,15 @@ class ABREngine {
 
     beginSession() {
         const { upgradeBackoffUntil, upgradeBackoffMs } = this;
+        const wasAutoAudioOnly = this.audioOnlyAuto &&
+            this.currentTrackId !== null && this.currentTrackId === this.audioTrackId;
         this.reset();
         this.upgradeBackoffUntil = upgradeBackoffUntil;
         this.upgradeBackoffMs = upgradeBackoffMs;
+        // A WHEP/ICE reconnect rebuilds the track registry. Keep the reason
+        // for being on audio-only across that rebuild, otherwise the recovery
+        // gate treats the new session like a manual audio selection forever.
+        this.audioOnlyAuto = wasAutoAudioOnly;
         this.currentTrackId = null;
         this.videoTrackIds = [];
         this.audioTrackId = null;
@@ -7635,6 +7670,7 @@ class ABREngine {
         }
 
         let downgradeReason = 'fps_low';
+        let lowFpsUpgradeBlocked = false;
         if (s.hasVideoSample || s.frozen) {
             const rttStable = this.rttStable(s.rttMs);
             const congested = this.rttCongested(s.rttMs);
@@ -7703,6 +7739,13 @@ class ABREngine {
                 : null;
             const decodeCaughtUp = this.upgradeMinFps !== null && Number.isFinite(s.statsFps) &&
                 s.statsFps > 0 && s.statsFps >= this.upgradeMinFps;
+            // A low-FPS sample must immediately block an upgrade. The
+            // downgrade threshold is intentionally sustained, but an upgrade
+            // must never start while the current layer is already below its
+            // decode target. Otherwise the stable clock can survive a short
+            // low-FPS episode and trigger a switch that immediately rolls
+            // back, which is visible as a freeze.
+            lowFpsUpgradeBlocked = averageLow || fpsLow || outputLow || stalled || !decodeCaughtUp;
             // A short decode dip interrupts the healthy streak for upgrades.
             // Downgrading for low FPS requires a persistently low average.
             const healthy = decodeCaughtUp && (!fpsLow || recoveringVideo) && !stalled &&
@@ -7782,6 +7825,13 @@ class ABREngine {
             }
         }
 
+        if (lowFpsUpgradeBlocked) {
+            this.stableSince = null;
+            this.lastDecision = 'hold';
+            this.lastReason = 'fps_low';
+            return null;
+        }
+
         // No quality upgrade while the media path is already this slow. Reset
         // the stability clock so the link must be under the limit for the
         // normal observation period after RTT recovers.
@@ -7806,11 +7856,19 @@ class ABREngine {
             this.lastReason = 'upgrade_backoff';
             return null;
         }
-        if (now - this.startedAt < ABR_CFG.WARMUP_MS) {
+        const currentHeight = this.trackShortSide(this.currentTrackId);
+        const targetHeight = this.trackShortSide(target);
+        const lowVideoRecovery = currentHeight > 0 && currentHeight <= 360 &&
+            targetHeight > 0 && targetHeight <= 720;
+        const warmupMs = lowVideoRecovery
+            ? ABR_CFG.LOW_VIDEO_UPGRADE_WARMUP_MS : ABR_CFG.WARMUP_MS;
+        const requiredGoodMedia = lowVideoRecovery
+            ? ABR_CFG.LOW_VIDEO_GOOD_MEDIA_CONFIRMATIONS : ABR_CFG.GOOD_MEDIA_CONFIRMATIONS;
+        if (now - this.startedAt < warmupMs) {
             this.lastReason = 'warmup';
             return null;
         }
-        if (this.goodMediaStreak < ABR_CFG.GOOD_MEDIA_CONFIRMATIONS) {
+        if (this.goodMediaStreak < requiredGoodMedia) {
             this.lastReason ||= 'waiting_for_healthy_samples';
             return null;
         }
@@ -7818,7 +7876,8 @@ class ABREngine {
         const ultraHdGate = this.needsUltraHdUpgradeGate(target);
         const stableMs = ultraHdGate
             ? ABR_CFG.ULTRA_HD_UPGRADE_STABLE_MS
-            : ABR_CFG.UPGRADE_STABLE_MS;
+            : lowVideoRecovery ? ABR_CFG.LOW_VIDEO_UPGRADE_STABLE_MS
+                : ABR_CFG.UPGRADE_STABLE_MS;
         if (now - this.stableSince < stableMs) {
             this.lastReason = ultraHdGate ? 'observing_ultra_hd_stability' : 'observing_stable_playback';
             return null;
