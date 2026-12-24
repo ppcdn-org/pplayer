@@ -146,6 +146,14 @@ test('TURN relay-only does not force remote candidates to TCP-only', () => {
     assert.match(source, /this\.forceRelay\) \{[\s\S]*?sdp = original;/);
 });
 
+test('ICE connection label distinguishes TURN/TLS from UDP', () => {
+    const helper = sdk.slice(sdk.indexOf('function candidatePairPathLabel('), sdk.indexOf('function isTurnTls443Url('));
+    assert.match(helper, /relayProtocol === 'tls'\) return 'TURN\/TLS'/);
+    assert.match(helper, /relayProtocol === 'tcp'\) return 'TURN\/TCP'/);
+    assert.match(helper, /protocol === 'udp'\) return 'UDP'/);
+    assert.match(sdk, /'ICE-connection': iceConnectionLabel/);
+});
+
 test('startup race recognizes TURN relay pairs as the TCP leg', () => {
     const source = readSection('function createEdgeTransportRace(', 'function observeTelemetryIce(');
     assert.match(source, /matchesTransport/);

@@ -3315,6 +3315,19 @@ function candidatePairDetails(pair, byId) {
     };
 }
 
+function candidatePairPathLabel(pair, byId, details = candidatePairDetails(pair, byId)) {
+    const relayProtocol = String(details?.relayProtocol || '').toLowerCase();
+    if (relayProtocol === 'tls') return 'TURN/TLS';
+    if (relayProtocol === 'tcp') return 'TURN/TCP';
+    if (relayProtocol === 'udp') return 'TURN/UDP';
+    const isRelay = details?.localType === 'relay' || details?.remoteType === 'relay';
+    const protocol = candidatePairProtocol(pair, byId);
+    if (isRelay) return protocol === 'tcp' ? 'TURN/TCP' : 'TURN/UDP';
+    if (protocol === 'tcp') return 'TCP';
+    if (protocol === 'udp') return 'UDP';
+    return null;
+}
+
 function isTurnTls443Url(value) {
     try {
         const parsed = new URL(String(value));
@@ -3340,7 +3353,8 @@ function logSelectedCandidatePair(pc) {
             ? pair.currentRoundTripTime * 1000 : null;
         const protocol = candidatePairProtocol(pair, byId);
         const details = candidatePairDetails(pair, byId);
-        const summary = `[ICE] selected pair family=${details.ipFamily} protocol=${protocol || '-'} ` +
+        const pathLabel = candidatePairPathLabel(pair, byId, details);
+        const summary = `[ICE] selected pair path=${pathLabel || '-'} family=${details.ipFamily} protocol=${protocol || '-'} ` +
             `local=${details.localType || '-'} ${details.localAddress || '-'} ` +
             `remote=${details.remoteType || '-'} ${details.remoteAddress || '-'} ` +
             `relay=${details.relayProtocol || '-'} rttMs=${rttMs === null ? '-' : rttMs.toFixed(1)}`;
@@ -4843,6 +4857,8 @@ async function updateStats() {
         const { pair, byId } = selectedCandidatePairOf(stats);
         networkStats = pair;
         const iceProtocol = pair?.state === 'succeeded' ? candidatePairProtocol(pair, byId) : null;
+        const iceConnectionLabel = pair?.state === 'succeeded'
+            ? candidatePairPathLabel(pair, byId) : null;
 
         // --- Compute live metrics ---
         let videoKbps = 0;
@@ -5210,7 +5226,7 @@ async function updateStats() {
         let html = renderStatGroup('Connection', {
             'Type': activePlaybackPathName === 'p2p' ? 'p2p' : 'edge-node',
             'edge-node-name': activePlaybackPathName === 'p2p' ? null : activeEdgeNodeName,
-            'ICE-connection': iceProtocol === 'tcp' || iceProtocol === 'udp' ? iceProtocol.toUpperCase() : null,
+            'ICE-connection': iceConnectionLabel,
         });
 
         const displayW = videoStats && (video.videoWidth || videoStats.frameWidth);
