@@ -129,6 +129,13 @@ test('TURN/TLS fallback uses relay-only ICE and filters non-TURN servers', () =>
     assert.match(setup, /TURN\/TLS ICE server is unavailable/);
 });
 
+test('platform WHEP discovers ICE servers from OPTIONS instead of fixed STUN only', () => {
+    const source = readSection('  #requestICEServers() {', '  #setupPeerConnection(iceServers, generation');
+    assert.match(source, /method: 'OPTIONS'/);
+    assert.match(source, /#linkToIceServers/);
+    assert.match(source, /platform-fallback/);
+});
+
 test('selected ICE diagnostics include IPv6 and relay details', () => {
     const source = sdk.slice(sdk.indexOf('function candidatePairDetails('), sdk.indexOf('function createEdgeTransportRace('));
     assert.match(source, /ipv6:/);

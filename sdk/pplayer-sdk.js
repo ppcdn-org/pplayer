@@ -6733,8 +6733,22 @@ class MediaMTXWebRTCReader {
 
   #requestICEServers() {
     if (this.conf.platform) {
-      this.#timing('options-ready', 'source=platform');
-      return Promise.resolve([{ urls: PLATFORM_STUN_URL }]);
+      this.#timing('options-start', 'source=platform');
+      return fetch(this.conf.url, { method: 'OPTIONS', headers: this.#authHeader() })
+        .then((res) => {
+          const servers = MediaMTXWebRTCReader.#linkToIceServers(res.headers.get('Link'));
+          if (!res.ok || servers.length === 0) throw new Error(`ICE OPTIONS failed: ${res.status}`);
+          const urls = servers.flatMap((server) => server.urls || []);
+          const turnTLS443 = urls.filter(isReaderTurnTls443Url).length;
+          console.log(`[ICE] WHEP OPTIONS servers=${servers.length} turnTLS443=${turnTLS443}`);
+          this.#timing('options-ready', `source=platform status=${res.status}`, 'options-start');
+          return servers;
+        })
+        .catch((error) => {
+          console.warn(`[ICE] platform OPTIONS failed; using fallback STUN: ${error.message}`);
+          this.#timing('options-ready', 'source=platform-fallback', 'options-start');
+          return [{ urls: PLATFORM_STUN_URL }];
+        });
     }
     this.#timing('options-start');
     const endpoint = new URL(this.conf.url, globalThis.location?.href);
