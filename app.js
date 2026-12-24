@@ -1,4 +1,4 @@
-import PPPlayer from './sdk/pplayer-sdk.js?v=1.0.90';
+import PPPlayer from './sdk/pplayer-sdk.js?v=1.0.91';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -45,11 +45,23 @@ let manualQuality = null;
 let qualityInteracting = false;
 let qualityInteractionAt = 0;
 let pendingQualityTracks = null;
+let statusClearTimer = null;
 
-function setStatus(text, isError = false) {
+function setStatus(text, isError = false, autoClearMs = 0) {
+    if (statusClearTimer !== null) {
+        clearTimeout(statusClearTimer);
+        statusClearTimer = null;
+    }
     ui.status.textContent = text || '';
     ui.status.style.color = isError ? '#ff8b8b' : '#9aa4b2';
     if (text && new URLSearchParams(location.search).getAll('debug').includes('verbose')) console.log(`[app] ${text}`);
+    if (text && autoClearMs > 0) {
+        const expected = text;
+        statusClearTimer = setTimeout(() => {
+            statusClearTimer = null;
+            if (ui.status.textContent === expected) setStatus('');
+        }, autoClearMs);
+    }
 }
 
 function setWsStatus(connected) {
@@ -555,7 +567,7 @@ async function uploadDebugLog() {
         }
         const id = payload && (payload.id || (payload.data && payload.data.id));
         console.log(`[DebugLog] uploaded id=${id}`);
-        setStatus(`Console log uploaded: ${id || 'ok'}`);
+        setStatus(`Console log uploaded: ${id || 'ok'}`, false, 5000);
     } catch (error) {
         setStatus(`Console log upload failed: ${error.message}`, true);
     } finally {
