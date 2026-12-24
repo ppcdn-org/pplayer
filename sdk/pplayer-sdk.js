@@ -3413,7 +3413,7 @@ function logSelectedCandidatePair(pc) {
             `local=${details.localType || '-'} ${details.localAddress || '-'} ` +
             `remote=${details.remoteType || '-'} ${details.remoteAddress || '-'} ` +
             `relay=${details.relayProtocol || '-'} rttMs=${rttMs === null ? '-' : rttMs.toFixed(1)}`;
-        console.log(summary);
+        if (playbackDebug) console.log(summary);
         playbackDebugLog('[ICE] selected pair:', {
             local: label(local),
             remote: label(remote),
@@ -6940,7 +6940,7 @@ class MediaMTXWebRTCReader {
       encodedInsertableStreams: this.conf.insertableStreams === true,
     });
     this.#timing('pc-created', '', 'options-ready');
-    if (this.forceRelay || activeIceServers.some((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]).some(isReaderTurnTls443Url))) {
+    if (playbackDebug && (this.forceRelay || activeIceServers.some((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]).some(isReaderTurnTls443Url)))) {
       console.log('[ICE] RTCPeerConnection ICE config', {
         policy: this.forceRelay ? 'relay' : 'all',
         servers: activeIceServers.map((s) => {
@@ -6962,7 +6962,7 @@ class MediaMTXWebRTCReader {
 
     this.pc.onicecandidate = (evt) => this.#onLocalCandidate(evt);
     this.pc.onicecandidateerror = (evt) => {
-      console.warn('[ICE] candidate error', {
+      if (playbackDebug) console.warn('[ICE] candidate error', {
         url: evt.url,
         errorCode: evt.errorCode,
         errorText: evt.errorText,
@@ -7221,7 +7221,7 @@ class MediaMTXWebRTCReader {
     if (this.state !== 'running') return;
     const generation = this.activePeerGeneration;
     if (evt.candidate !== null) {
-      if (evt.candidate.type === 'relay' || evt.candidate.protocol === 'tcp') {
+      if (playbackDebug && (evt.candidate.type === 'relay' || evt.candidate.protocol === 'tcp')) {
         console.log('[ICE] local candidate', {
           type: evt.candidate.type,
           protocol: evt.candidate.protocol,
