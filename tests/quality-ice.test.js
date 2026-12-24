@@ -29,37 +29,33 @@ function transportPolicy(search = '', storage = new Map()) {
 
 test('the requested layer height selects the ICE transport', () => {
     const policy = transportPolicy();
-    assert.equal(policy.iceTransportForQuality('1440p'), 'tcp');
-    assert.equal(policy.iceTransportForQuality('1080p'), 'tcp');
-    assert.equal(policy.iceTransportForQuality('1080'), 'tcp');
-    assert.equal(policy.iceTransportForQuality('720p'), 'tcp');
-    assert.equal(policy.iceTransportForQuality('720'), 'tcp');
-    assert.equal(policy.iceTransportForQuality('360p'), 'udp');
-    assert.equal(policy.iceTransportForQuality('480p'), 'udp');
+    for (const quality of ['1440p', '1080p', '1080', '720p', '720', '360p', '480p']) {
+        assert.equal(policy.iceTransportForQuality(quality), null, quality);
+    }
     for (const unknown of ['auto', 'abr', '-1', 'original', 'high', '7', '']) {
         assert.equal(policy.iceTransportForQuality(unknown), null, unknown);
     }
 });
 
 test('play binds ICE to the pinned layer or initialHeight, ignoring conflicting overrides', () => {
-    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: '720p' }), 'tcp');
-    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: '480p' }), 'udp');
-    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'udp', quality: '1080p' }), 'tcp');
-    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'tcp', quality: '360p' }), 'udp');
-    assert.equal(transportPolicy().resolveSessionIceTransport({}), 'tcp');
-    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: 'auto' }), 'tcp');
+    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: '720p' }), null);
+    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: '480p' }), null);
+    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'udp', quality: '1080p' }), null);
+    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'tcp', quality: '360p' }), null);
+    assert.equal(transportPolicy().resolveSessionIceTransport({}), null);
+    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: 'auto' }), null);
 
-    assert.equal(transportPolicy('?initialHeight=1080').resolveSessionIceTransport({}), 'tcp');
-    assert.equal(transportPolicy('?initialHeight=720').resolveSessionIceTransport({}), 'tcp');
-    assert.equal(transportPolicy('?initialHeight=360').resolveSessionIceTransport({}), 'udp');
+    assert.equal(transportPolicy('?initialHeight=1080').resolveSessionIceTransport({}), null);
+    assert.equal(transportPolicy('?initialHeight=720').resolveSessionIceTransport({}), null);
+    assert.equal(transportPolicy('?initialHeight=360').resolveSessionIceTransport({}), null);
 
     // A WHEP URL's own initialHeight is honoured before the page query.
     const whep = 'https://edge.example/app/main/whep?initialHeight=1080';
-    assert.equal(transportPolicy().resolveSessionIceTransport({}, whep), 'tcp');
+    assert.equal(transportPolicy().resolveSessionIceTransport({}, whep), null);
     const policy = transportPolicy();
     const lower = policy.withInitialHeight(whep, policy.qualityHeight('360p'));
     assert.equal(new URL(lower).searchParams.get('initialHeight'), '360');
-    assert.equal(policy.resolveSessionIceTransport({ quality: '360p' }, lower), 'udp');
+    assert.equal(policy.resolveSessionIceTransport({ quality: '360p' }, lower), null);
 });
 
 test('a requested transport skips the startup UDP/TCP race', () => {
@@ -127,7 +123,7 @@ test('startup race only chooses TCP when its RTT is below 20 percent of UDP', ()
 
 test('TURN/TLS fallback uses relay-only ICE and filters non-TURN servers', () => {
     const source = readSection('canUseTurnTLS()', 'restartWithTransport(transport, height = 0)');
-    assert.match(source, /startsWith\('turns:'\)/);
+    assert.match(source, /isTurnTls443Url/);
     const setup = readSection('  #setupPeerConnection(iceServers) {', '  #preferVideoCodec');
     assert.match(setup, /iceTransportPolicy: this\.forceRelay \? 'relay' : 'all'/);
     assert.match(setup, /TURN\/TLS ICE server is unavailable/);

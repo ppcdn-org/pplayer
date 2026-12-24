@@ -3302,12 +3302,15 @@ function candidatePairDetails(pair, byId) {
     const address = candidate => candidate?.address || candidate?.ip || candidate?.ipAddress || '';
     const localAddress = address(local);
     const remoteAddress = address(remote);
+    const ipFamily = localAddress.includes(':') || remoteAddress.includes(':') ? 'IPv6' :
+        localAddress || remoteAddress ? 'IPv4' : 'unknown';
     return {
         localType: local?.candidateType || null,
         remoteType: remote?.candidateType || null,
         localAddress,
         remoteAddress,
         ipv6: localAddress.includes(':') || remoteAddress.includes(':'),
+        ipFamily,
         relayProtocol: local?.relayProtocol || remote?.relayProtocol || null,
     };
 }
@@ -3336,12 +3339,19 @@ function logSelectedCandidatePair(pc) {
         const rttMs = Number.isFinite(pair.currentRoundTripTime) && pair.currentRoundTripTime > 0
             ? pair.currentRoundTripTime * 1000 : null;
         const protocol = candidatePairProtocol(pair, byId);
+        const details = candidatePairDetails(pair, byId);
+        const summary = `[ICE] selected pair family=${details.ipFamily} protocol=${protocol || '-'} ` +
+            `local=${details.localType || '-'} ${details.localAddress || '-'} ` +
+            `remote=${details.remoteType || '-'} ${details.remoteAddress || '-'} ` +
+            `relay=${details.relayProtocol || '-'} rttMs=${rttMs === null ? '-' : rttMs.toFixed(1)}`;
+        console.log(summary);
         playbackDebugLog('[ICE] selected pair:', {
             local: label(local),
             remote: label(remote),
             currentRoundTripTimeMs: rttMs,
+            ...details,
         });
-        return { rttMs, protocol, incomingBps: pair.availableIncomingBitrate, ...candidatePairDetails(pair, byId) };
+        return { rttMs, protocol, incomingBps: pair.availableIncomingBitrate, ...details };
     }).catch(() => null);
 }
 
