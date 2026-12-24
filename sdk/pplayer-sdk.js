@@ -3358,11 +3358,12 @@ function createEdgeTransportRace(url, generation) {
     const pending = () => !done && generation === readerGeneration;
     const timer = setTimeout(() => {
         if (!pending()) return finish(null, false);
-        if (!chosen && legs.tcp?.ready) {
+        if (!chosen && legs.tcp?.ready && legs.tcp.rtt > 0 && legs.udp?.rtt > 0 &&
+            legs.tcp.rtt < legs.udp.rtt * 0.2) {
             chosen = 'tcp';
             legs.tcp.promote();
         }
-        finish(chosen || 'udp');
+        finish(chosen || (legs.udp?.ready ? 'udp' : 'tcp'));
     }, 2500);
 
     function finish(transport = chosen, cache = true) {
@@ -3395,7 +3396,7 @@ function createEdgeTransportRace(url, generation) {
             chosen = 'tcp';
             tcp.promote();
             finish('tcp');
-        } else if (udp.ready && tcp.ready && !chosen) {
+        } else if (udp.ready && tcp.ready && udp.rtt > 0 && tcp.rtt > 0 && !chosen) {
             chosen = 'udp';
             udp.promote();
             finish('udp');
