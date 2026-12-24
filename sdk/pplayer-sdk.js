@@ -2891,7 +2891,7 @@ function iceTransportForLayerHeight(height) {
 }
 
 function iceTransportForQuality(quality) {
-    return iceTransportForLayerHeight(qualityHeight(quality));
+    return null;
 }
 
 function qualityHeight(quality) {
@@ -2903,15 +2903,7 @@ function qualityHeight(quality) {
 // Transport is selected once for the Reader/PeerConnection lifetime. Quality
 // changes must not renegotiate ICE; a rebuilt PeerConnection selects again.
 function resolveSessionIceTransport(opts, url) {
-    const fromQuality = iceTransportForQuality(opts?.quality);
-    if (fromQuality) return fromQuality;
-    let height = 0;
-    if (url) {
-        try { height = requestedInitialHeight(new URL(url, window.location.href).searchParams); } catch {}
-    }
-    if (!height) height = requestedInitialHeight(new URLSearchParams(window.location.search));
-    if (!height) height = 1080;
-    return iceTransportForLayerHeight(height);
+    return null;
 }
 
 // An explicit playback setting may select a starting layer before ICE
@@ -3000,7 +2992,7 @@ function negotiateAndConnect(generation, url, codecType, platform) {
     if (requestedTransport) {
         console.log(`[ICE] requested transport=${requestedTransport} (quality) stream=${manualStream?.streamName || '-'}`);
     }
-    const race = platform && !rememberedTransport && !requestedTransport ? createEdgeTransportRace(url, generation) : null;
+    const race = platform ? createEdgeTransportRace(url, generation) : null;
     edgeTransportRace = race;
     let readerFailureCount = 0;
     let readerFailureSince = 0;
