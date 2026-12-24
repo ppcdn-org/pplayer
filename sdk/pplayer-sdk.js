@@ -6777,6 +6777,9 @@ class MediaMTXWebRTCReader {
         const urls = servers.flatMap((s) => s.urls || []);
         const stun = urls.filter((u) => /^stuns?:/i.test(u)).length;
         const turn = urls.filter((u) => /^turns?:/i.test(u)).length;
+        console.log(`[ICE] WHEP OPTIONS servers=${servers.length} stun=${stun} turnTLS=${turn} ` +
+          `turnTLS443=${urls.filter(isReaderTurnTls443Url).length}` +
+          (urls.length ? ` urls=${urls.join(',')}` : ' urls=none'));
         playbackDebugLog(`[ICE] servers: ${servers.length} total (${stun} stun, ${turn} turn)` +
           (urls.length ? ` urls=${urls.join(',')}` : ' (none)'));
       } catch (e) { /* never let diagnostics break ICE setup */ }
