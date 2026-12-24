@@ -2891,7 +2891,9 @@ function iceTransportForLayerHeight(height) {
 }
 
 function iceTransportForQuality(quality) {
-    return iceTransportForLayerHeight(qualityHeight(quality));
+    // ICE is selected from candidate availability and measured RTT, never
+    // from the requested video quality.
+    return null;
 }
 
 function qualityHeight(quality) {
@@ -2903,20 +2905,9 @@ function qualityHeight(quality) {
 // Transport is selected once for the Reader/PeerConnection lifetime. Quality
 // changes must not renegotiate ICE; a rebuilt PeerConnection selects again.
 function resolveSessionIceTransport(opts, url) {
-    const fromQuality = iceTransportForQuality(opts?.quality);
-    if (fromQuality) return fromQuality;
-    let height = 0;
-    if (url) {
-        try {
-            height = requestedInitialHeight(new URL(url, window.location.href).searchParams);
-        } catch {}
-    }
-    if (!height) height = requestedInitialHeight(new URLSearchParams(window.location.search));
-    // Auto playback defaults to the 1080p rung. Keep its startup transport
-    // aligned with the same 720p-and-above TCP policy used by later ABR
-    // switches instead of racing UDP first.
-    if (!height) height = 1080;
-    return iceTransportForLayerHeight(height);
+    // Let the startup race compare IPv4/IPv6 UDP and TCP candidates. A new
+    // PeerConnection after a disconnect makes a fresh decision as well.
+    return null;
 }
 
 // An explicit playback setting may select a starting layer before ICE
@@ -2998,7 +2989,9 @@ function negotiateAndConnect(generation, url, codecType, platform) {
     url = platform ? withPlatformStartupHeight(url, sdkLastPlayOptions?.quality) : withInitialHeight(url);
     updatePlaybackCodecStatus(codecType);
     const trace = startupTrace;
-    const rememberedTransport = platform && readRememberedIceTransport(url);
+    // Re-select ICE for every new PeerConnection instead of reusing a previous
+    // transport decision.
+    const rememberedTransport = null;
     const requestedTransport = platform ? resolveSessionIceTransport(sdkLastPlayOptions, url) : null;
     if (requestedTransport) {
         console.log(`[ICE] requested transport=${requestedTransport} (quality) stream=${manualStream?.streamName || '-'}`);
@@ -3386,10 +3379,10 @@ function createEdgeTransportRace(url, generation) {
             chosen = 'tcp';
             tcp.promote();
             finish('tcp');
-        } else if (udp.ready && !chosen) {
+        } else if (udp.ready && tcp.ready && !chosen) {
             chosen = 'udp';
             udp.promote();
-            if (tcp.failed) finish('udp');
+            finish('udp');
         }
     }
 
@@ -5840,6 +5833,27 @@ function iceCandidateTransport(value) {
     return (rest.split(' ')[2] || '').toLowerCase();
 }
 
+function iceCandidateAddress(value) {
+    const text = String(value || '');
+    const rest = text.startsWith('a=candidate:')
+        ? text.slice('a=candidate:'.length) : text;
+    return rest.split(' ')[4] || '';
+}
+
+function preferIpv6Candidates(sdp, label) {
+    const lines = String(sdp || '').split('\r\n');
+    const candidates = lines.filter(line => line.startsWith('a=candidate:'));
+    const ipv6 = candidates.filter(line => iceCandidateAddress(line).includes(':'));
+    if (!ipv6.length) return String(sdp || '');
+    const filtered = lines.filter(line => !line.startsWith('a=candidate:') ||
+        iceCandidateAddress(line).includes(':'));
+    const removed = candidates.length - ipv6.length;
+    if (removed > 0) {
+        playbackDebugLog(`[${label}] IPv6 preferred: kept ${ipv6.length} IPv6 candidate(s), discarded ${removed} IPv4 candidate(s)`);
+    }
+    return filtered.join('\r\n');
+}
+
 function preferUdpSdp(sdp, label) {
     const text = String(sdp || '');
     const lines = text.split('\r\n');
@@ -5874,7 +5888,7 @@ function preferUdpSdp(sdp, label) {
         playbackDebugLog(`[${label}] UDP preferred: kept ${udp} UDP candidate(s), ` +
             `discarded ${dropped} non-UDP (TCP) candidate(s)`);
     }
-    return kept.join('\r\n');
+    return preferIpv6Candidates(kept.join('\r\n'), label);
 }
 
 function sdpCandidateCounts(sdp) {
@@ -5913,7 +5927,7 @@ function tcpOnlySdp(sdp, label) {
     if (dropped > 0) {
         playbackDebugLog(`[${label}] TCP-only: discarded ${dropped} non-TCP candidate(s)`);
     }
-    return kept.join('\r\n');
+    return preferIpv6Candidates(kept.join('\r\n'), label);
 }
 
 // SELECT_LAYER reason that tells mmx this switch is the client carrying out
