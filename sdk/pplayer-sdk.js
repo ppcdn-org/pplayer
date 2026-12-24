@@ -6996,6 +6996,11 @@ class MediaMTXWebRTCReader {
         this.forceTcp = false;
         sdp = preferUdpSdp(original, 'ICE');
       }
+    } else if (this.forceRelay) {
+      // TURN relay is transport-independent and its publicly advertised relay
+      // address may be IPv4 while the edge also offers IPv6 candidates. Keep
+      // every edge candidate family so the relay pair can match one of them.
+      sdp = original;
     } else {
       sdp = preferUdpSdp(original, 'ICE');
       if (!this.lastAnswerHasUdp && this.lastAnswerHasTcp) this.forceTcp = true;

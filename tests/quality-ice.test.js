@@ -143,6 +143,7 @@ test('startup race allows TURN/TLS TCP enough time before UDP fallback', () => {
 test('TURN relay-only does not force remote candidates to TCP-only', () => {
     const source = readSection('  #setAnswer(answer) {', '  canSwitchTransport()');
     assert.match(source, /this\.forceTcp && !this\.forceRelay/);
+    assert.match(source, /this\.forceRelay\) \{[\s\S]*?sdp = original;/);
 });
 
 test('startup race recognizes TURN relay pairs as the TCP leg', () => {
