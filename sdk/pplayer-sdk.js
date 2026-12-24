@@ -3114,6 +3114,9 @@ function negotiateAndConnect(generation, url, codecType, platform) {
             },
             onError: (err, httpStatus) => {
                 tracks.length = 0;
+                if (race?.pending()) {
+                    console.warn(`[ICE] race leg ${transport} error:`, err?.message || String(err), httpStatus || '');
+                }
                 if (transport === 'udp' && httpStatus && race?.pending()) race.finish();
                 if (race?.pending() && race.failed(transport)) return;
                 noteReaderFailure(err);
@@ -3396,6 +3399,12 @@ function createEdgeTransportRace(url, generation) {
         const { udp, tcp } = legs;
         if (!udp || !tcp) return;
         if (udp.ready && udp.rtt > 0 && udp.rtt < FAST_UDP_RTT_MS) {
+            chosen = 'udp';
+            udp.promote();
+            finish('udp');
+            return;
+        }
+        if (udp.ready && tcp.failed) {
             chosen = 'udp';
             udp.promote();
             finish('udp');
@@ -6848,6 +6857,20 @@ class MediaMTXWebRTCReader {
       encodedInsertableStreams: this.conf.insertableStreams === true,
     });
     this.#timing('pc-created', '', 'options-ready');
+    if (this.forceRelay || activeIceServers.some((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]).some(isReaderTurnTls443Url))) {
+      console.log('[ICE] RTCPeerConnection ICE config', {
+        policy: this.forceRelay ? 'relay' : 'all',
+        servers: activeIceServers.map((s) => {
+          const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+          return {
+            urls,
+            hasUsername: !!s.username,
+            hasCredential: !!s.credential,
+            turnTLS443: urls.some(isReaderTurnTls443Url),
+          };
+        }),
+      });
+    }
 
     const direction = 'recvonly';
     const videoTransceiver = this.pc.addTransceiver('video', { direction });
@@ -6855,6 +6878,15 @@ class MediaMTXWebRTCReader {
     this.#preferVideoCodec(videoTransceiver);
 
     this.pc.onicecandidate = (evt) => this.#onLocalCandidate(evt);
+    this.pc.onicecandidateerror = (evt) => {
+      console.warn('[ICE] candidate error', {
+        url: evt.url,
+        errorCode: evt.errorCode,
+        errorText: evt.errorText,
+        port: evt.port,
+        forceRelay: this.forceRelay,
+      });
+    };
     // ICE connectivity is known before DTLS finishes; the RTT fallback can
     // therefore restart over TCP before paying the UDP DTLS handshake.
     this.pc.oniceconnectionstatechange = () => {
@@ -7106,6 +7138,15 @@ class MediaMTXWebRTCReader {
     if (this.state !== 'running') return;
     const generation = this.activePeerGeneration;
     if (evt.candidate !== null) {
+      if (evt.candidate.type === 'relay' || evt.candidate.protocol === 'tcp') {
+        console.log('[ICE] local candidate', {
+          type: evt.candidate.type,
+          protocol: evt.candidate.protocol,
+          relayProtocol: evt.candidate.relayProtocol,
+          address: evt.candidate.address,
+          port: evt.candidate.port,
+        });
+      }
       this.#timing('candidate-' + (evt.candidate.type || 'unknown'),
         `protocol=${evt.candidate.protocol || 'unknown'}`, 'local-description-start');
       // Local TCP candidates are still sent: they are only pairable when the
