@@ -6409,6 +6409,7 @@ class MediaMTXWebRTCReader {
     this.upgradeConnectTimer = null;
     this.connectTimer = null;
     this.pc = null;
+    this.peerGeneration = 0;
     this.offerData = null;
     this.sessionUrl = null;
     this.queuedCandidates = [];
@@ -6661,12 +6662,13 @@ class MediaMTXWebRTCReader {
   }
 
   #start() {
+    const generation = ++this.peerGeneration;
     this.timingAttempt++;
     this.timingPatchCount = 0;
     this.timedDtlsTransports = new WeakSet();
     this.#timing('attempt-start', this.forceTcp ? 'transport=tcp' : 'transport=udp');
     this.#requestICEServers()
-      .then((iceServers) => this.#setupPeerConnection(iceServers))
+      .then((iceServers) => this.#setupPeerConnection(iceServers, generation))
       .then((offer) => this.#sendOffer(offer))
       .then((answer) => this.#setAnswer(answer))
       .then(() => {
@@ -6782,8 +6784,10 @@ class MediaMTXWebRTCReader {
     });
   }
 
-  #setupPeerConnection(iceServers) {
+  #setupPeerConnection(iceServers, generation = this.peerGeneration) {
     if (this.state !== 'running') throw new Error('closed');
+    if (generation !== this.peerGeneration) throw new Error('stale PeerConnection generation');
+    this.activePeerGeneration = generation;
     this.lastIceServers = iceServers;
     if (this.forceTcp && !this.forceRelay && iceServers.some((server) =>
         (Array.isArray(server.urls) ? server.urls : [server.urls]).some(url =>
@@ -7068,6 +7072,7 @@ class MediaMTXWebRTCReader {
 
   #onLocalCandidate(evt) {
     if (this.state !== 'running') return;
+    const generation = this.activePeerGeneration;
     if (evt.candidate !== null) {
       this.#timing('candidate-' + (evt.candidate.type || 'unknown'),
         `protocol=${evt.candidate.protocol || 'unknown'}`, 'local-description-start');
@@ -7076,19 +7081,29 @@ class MediaMTXWebRTCReader {
       if (this.sessionUrl === null) {
         this.queuedCandidates.push(evt.candidate);
       } else {
-        this.#sendLocalCandidates([evt.candidate]);
+        this.#sendLocalCandidates([evt.candidate], generation);
       }
     }
   }
 
-  #sendLocalCandidates(candidates) {
+  #sendLocalCandidates(candidates, generation = this.activePeerGeneration) {
+    if (generation !== this.peerGeneration || this.state !== 'running' || !this.sessionUrl) {
+      this.#timing('candidate-patch-stale', 'generation=' + generation);
+      return;
+    }
+    const sessionUrl = this.sessionUrl;
+    const offerData = this.offerData;
     const name = 'candidate-patch' + ++this.timingPatchCount;
     this.#timing(name + '-start', `count=${candidates.length}`);
     fetch(this.sessionUrl, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/trickle-ice-sdpfrag', 'If-Match': '*' },
-      body: MediaMTXWebRTCReader.#generateSdpFragment(this.offerData, candidates),
+      body: MediaMTXWebRTCReader.#generateSdpFragment(offerData, candidates),
     }).then((res) => {
+        if (res.status === 404 && (generation !== this.peerGeneration || sessionUrl !== this.sessionUrl)) {
+          console.debug('[ICE] stale candidate PATCH ignored', { generation, sessionUrl });
+          return;
+        }
         this.#timing(name + '-response', `status=${res.status}`, name + '-start');
     }).catch((err) => {
         console.warn("Candidate patch failed:", err);

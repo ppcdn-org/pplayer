@@ -123,8 +123,8 @@ test('startup race only chooses TCP when its RTT is below 20 percent of UDP', ()
 
 test('TURN/TLS fallback uses relay-only ICE and filters non-TURN servers', () => {
     const source = readSection('canUseTurnTLS()', 'restartWithTransport(transport, height = 0)');
-    assert.match(source, /isTurnTls443Url/);
-    const setup = readSection('  #setupPeerConnection(iceServers) {', '  #preferVideoCodec');
+    assert.match(source, /isReaderTurnTls443Url/);
+    const setup = readSection('  #setupPeerConnection(iceServers, generation', '  #preferVideoCodec');
     assert.match(setup, /iceTransportPolicy: this\.forceRelay \? 'relay' : 'all'/);
     assert.match(setup, /TURN\/TLS ICE server is unavailable/);
 });
