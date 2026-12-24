@@ -3420,7 +3420,9 @@ function createEdgeTransportRace(url, generation) {
         add(name, reader, promote, clearTracks) { legs[name] = { reader, promote, clearTracks }; },
         sample(name, pc) {
             logSelectedCandidatePair(pc).then((sample) => {
-                if (!pending() || legs[name]?.reader.pc !== pc || sample?.protocol !== name || !(sample.rttMs > 0)) return;
+                const matchesTransport = sample?.protocol === name ||
+                    (name === 'tcp' && (sample?.localType === 'relay' || sample?.relayProtocol === 'tcp'));
+                if (!pending() || legs[name]?.reader.pc !== pc || !matchesTransport || !(sample.rttMs > 0)) return;
                 legs[name].rtt = sample.rttMs;
                 evaluate();
             });
