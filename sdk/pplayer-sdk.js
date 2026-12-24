@@ -42,6 +42,8 @@ const SDK_STYLE = `
 .pplayer-sdk-stats .stat-val.warn{color:#ffc107}
 .pplayer-sdk-stats .stat-val.bad{color:#dc3545}
 .pplayer-sdk-ws-status{display:none!important}
+.pplayer-sdk-ice-path{position:absolute;top:10px;left:10px;z-index:3;display:flex;align-items:center;gap:6px;background:rgba(0,0,0,.78);border:1px solid #444;border-radius:5px;padding:4px 6px;color:#fff;font-size:12px;font-family:monospace}
+.pplayer-sdk-ice-path select{background:#222;color:#fff;border:1px solid #555;border-radius:3px;font-size:12px;padding:2px 4px}
 `;
 
 let singleton = null;
@@ -137,6 +139,20 @@ function mountPlayer(container, options) {
   const streamInput = createElement('input', { id: 'streamInput', type: 'text' });
   const p2pCheckbox = createElement('input', { id: 'p2pCheckbox', type: 'checkbox', checked: true });
   const layerSelect = createElement('select', { id: 'layerSelect' });
+  const icePathSelect = createElement('select', { id: 'icePathSelect', title: 'ICE path' });
+  for (const [value, text] of [
+    ['auto', 'Auto'],
+    ['turn-tls', 'TURN/TLS:443'],
+    ['tcp', 'TCP:8189'],
+    ['udp', 'UDP:8890'],
+  ]) {
+    icePathSelect.appendChild(createElement('option', { value, textContent: text }));
+  }
+  icePathSelect.value = 'auto';
+  const icePathBar = createElement('div', { className: 'pplayer-sdk-ice-path', title: 'ICE path' }, [
+    createElement('span', { textContent: 'ICE' }),
+    icePathSelect,
+  ]);
   const wsStatus = createElement('span', { id: 'wsStatus', className: 'pplayer-sdk-ws-status' });
   const buttonIds = [
     'startPlay', 'stopPlay', 'videoPauseBtn', 'audioPauseBtn',
@@ -152,6 +168,7 @@ function mountPlayer(container, options) {
 
   root.appendChild(video);
   root.appendChild(stats);
+  root.appendChild(icePathBar);
   root.appendChild(controls);
   container.appendChild(root);
 
@@ -434,6 +451,7 @@ const P2P_MAX_BITRATE_KBPS = 3000;
 const video = document.getElementById('player-container-id') || document.getElementById('video');
 const statsContainer = document.querySelector('#local-video .stat ul') || document.getElementById('stats');
 const layerSelect = document.getElementById('quality-select') || document.getElementById('layerSelect');
+const icePathSelect = document.getElementById('icePathSelect');
 const wsStatusDot = document.getElementById('wsStatus');
 const streamInputEl = document.getElementById('streamInput');
 (() => {
@@ -1076,6 +1094,7 @@ let fpsLowLatched = false;
 let fpsLowReportPending = false;
 let initialHeightApplied = false;
 let sdkLastPlayOptions = null;
+let icePathPreference = 'auto';
 let pendingQualityTarget = null;
 // Tencent parity: 1440p/1080p/720p connect over TCP, 360p and audio-only over
 // UDP. Auto mode keeps the SDK's UDP/TCP startup race because the layer is only
@@ -2850,6 +2869,25 @@ layerSelect.addEventListener('change', (e) => {
     applyLayerSelection(e.target.value);
 });
 
+function applyIcePathSelection(value) {
+    const next = ['auto', 'turn-tls', 'tcp', 'udp'].includes(value) ? value : 'auto';
+    icePathPreference = next;
+    if (icePathSelect) icePathSelect.value = next;
+    console.log(`[ICE] path selection=${next}`);
+    if (sdkLastPlayOptions && (reader || playbackRace || activePlaybackPath)) {
+        apiPlay(sdkLastPlayOptions).catch((error) => {
+            console.warn('[ICE] path switch failed:', error && error.message);
+        });
+    }
+    return true;
+}
+
+if (icePathSelect) {
+    icePathSelect.addEventListener('change', (e) => {
+        applyIcePathSelection(e.target.value);
+    });
+}
+
 // Tracks which codec path (see insertCodecTypeSegment above) the active
 // session is using - attachSeiTimestampReader needs it to pick the right NAL
 // framing (see sei-timestamp.js). No longer surfaced in the UI: with a
@@ -2993,7 +3031,9 @@ function negotiateAndConnect(generation, url, codecType, platform) {
     if (requestedTransport) {
         console.log(`[ICE] requested transport=${requestedTransport} (quality) stream=${manualStream?.streamName || '-'}`);
     }
-    const race = platform ? createEdgeTransportRace(url, generation) : null;
+    const icePath = platform ? icePathPreference : 'auto';
+    console.log(`[ICE] path preference=${icePath}`);
+    const race = platform && icePath === 'auto' ? createEdgeTransportRace(url, generation) : null;
     edgeTransportRace = race;
     let readerFailureCount = 0;
     let readerFailureSince = 0;
@@ -3044,10 +3084,11 @@ function negotiateAndConnect(generation, url, codecType, platform) {
             url,
             platform,
             transport,
+            icePath,
             layerIcePreference: platform ? requestedTransport : null,
             transportTrial: race ? transport : null,
             comparedTransports: Boolean(race),
-            rememberTransport: platform && !race,
+            rememberTransport: platform && !race && icePath === 'auto',
             retryPause: 100,
             onSessionEnd: (sessionId, renegotiating = false) => {
                 if (isActive() && sessionId && controlClient?.sessionId === sessionId) {
@@ -3249,8 +3290,18 @@ function negotiateAndConnect(generation, url, codecType, platform) {
         }
     }
 
-    reader = createReader(race ? 'udp' : requestedTransport || rememberedTransport || undefined);
-    if (race) createReader('tcp');
+    if (race) {
+        reader = createReader('udp');
+        createReader('tcp');
+    } else if (platform && icePath === 'turn-tls') {
+        reader = createReader(undefined);
+    } else if (platform && icePath === 'tcp') {
+        reader = createReader('tcp');
+    } else if (platform && icePath === 'udp') {
+        reader = createReader('udp');
+    } else {
+        reader = createReader(requestedTransport || rememberedTransport || undefined);
+    }
 }
 
 // mmx only accepts the ABR control WebSocket once the WHEP session's own
@@ -5760,6 +5811,7 @@ function apiGetState() {
         muted: video.muted,
         recording: !!(mediaRecorder && mediaRecorder.state === 'recording'),
         quality: layerSelect ? layerSelect.value : null,
+        icePath: icePathPreference,
         p2p: preferP2P(),
         statisticsVisible: statsContainer ? !statsContainer.classList.contains('collapsed') : false,
         tracks: apiGetTracks(),
@@ -6452,8 +6504,9 @@ class MediaMTXWebRTCReader {
     // Start with the transport that last connected successfully (30min TTL);
     // otherwise UDP preference. A one-shot startup retry can still explicitly
     // select TCP when the current session supports it.
-    this.forceTcp = (conf.transport || (conf.platform && readRememberedIceTransport(conf.url))) === 'tcp';
-    this.forceRelay = false;
+    this.icePath = conf.icePath || 'auto';
+    this.forceTcp = this.icePath === 'tcp' || (conf.transport || (conf.platform && readRememberedIceTransport(conf.url))) === 'tcp';
+    this.forceRelay = this.icePath === 'turn-tls' || conf.forceRelay === true;
     this.turnFallbackAttempted = false;
     this.layerIcePreference = conf.layerIcePreference;
     this.pendingLayerAfterTransportSwitch = null;
@@ -6842,16 +6895,25 @@ class MediaMTXWebRTCReader {
     if (generation !== this.peerGeneration) throw new Error('stale PeerConnection generation');
     this.activePeerGeneration = generation;
     this.lastIceServers = iceServers;
-    if (this.forceTcp && !this.forceRelay && iceServers.some((server) =>
-        (Array.isArray(server.urls) ? server.urls : [server.urls]).some(url =>
-        isReaderTurnTls443Url(url)))) {
+    const hasTurnTls443 = iceServers.some((server) =>
+      (Array.isArray(server.urls) ? server.urls : [server.urls]).some(isReaderTurnTls443Url));
+    if (this.icePath === 'turn-tls') this.forceRelay = true;
+    if (this.forceTcp && !this.forceRelay && this.icePath !== 'tcp' && hasTurnTls443) {
       this.forceRelay = true;
       console.log('[ICE] TCP policy mapped to TURN/TLS:443 for this connection');
     }
-    const activeIceServers = this.forceRelay
-      ? iceServers.filter((server) => (Array.isArray(server.urls) ? server.urls : [server.urls])
-          .some(url => isReaderTurnTls443Url(url)))
-      : iceServers;
+    const hasTurn = (server) => (Array.isArray(server.urls) ? server.urls : [server.urls])
+      .some(url => /^turns?:/i.test(url));
+    let activeIceServers = iceServers;
+    if (this.forceRelay) {
+      activeIceServers = iceServers.filter((server) => (Array.isArray(server.urls) ? server.urls : [server.urls])
+        .some(isReaderTurnTls443Url));
+    } else if (this.conf.platform && (this.icePath === 'tcp' || this.icePath === 'udp' ||
+        (this.icePath === 'auto' && !this.forceTcp))) {
+      // Forced direct paths and the Auto UDP leg must not gather TURN relay
+      // candidates; Auto's TCP leg is the TURN/TLS path.
+      activeIceServers = iceServers.filter((server) => !hasTurn(server));
+    }
     if (this.forceRelay && activeIceServers.length === 0) {
       throw new Error('TURN/TLS ICE server is unavailable');
     }

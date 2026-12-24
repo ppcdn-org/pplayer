@@ -61,9 +61,9 @@ test('play binds ICE to the pinned layer or initialHeight, ignoring conflicting 
 test('a requested transport skips the startup UDP/TCP race', () => {
     const source = readSection('function negotiateAndConnect(', '// mmx only accepts the ABR control WebSocket');
     assert.match(source, /const requestedTransport = platform \? resolveSessionIceTransport\(sdkLastPlayOptions, url\) : null;/);
-    assert.match(source, /const race = platform \? createEdgeTransportRace\(url, generation\) : null/);
-    assert.match(source, /createReader\(race \? 'udp' : requestedTransport \|\| rememberedTransport \|\| undefined\)/);
-    assert.match(source, /if \(race\) createReader\('tcp'\);/);
+    assert.match(source, /const race = platform && icePath === 'auto' \? createEdgeTransportRace\(url, generation\) : null/);
+    assert.match(source, /reader = createReader\('udp'\)/);
+    assert.match(source, /createReader\('tcp'\)/);
 });
 
 function switchPolicy() {
@@ -144,6 +144,23 @@ test('TURN relay-only does not force remote candidates to TCP-only', () => {
     const source = readSection('  #setAnswer(answer) {', '  canSwitchTransport()');
     assert.match(source, /this\.forceTcp && !this\.forceRelay/);
     assert.match(source, /this\.forceRelay\) \{[\s\S]*?sdp = original;/);
+});
+
+test('ICE path selector defaults to Auto with the required options', () => {
+    assert.match(sdk, /id: 'icePathSelect'/);
+    assert.match(sdk, /\['auto', 'Auto'\]/);
+    assert.match(sdk, /\['turn-tls', 'TURN\/TLS:443'\]/);
+    assert.match(sdk, /\['tcp', 'TCP:8189'\]/);
+    assert.match(sdk, /\['udp', 'UDP:8890'\]/);
+    assert.match(sdk, /icePathSelect\.value = 'auto'/);
+});
+
+test('ICE path preference forces TURN, TCP, or UDP reader selection', () => {
+    const source = readSection('function negotiateAndConnect(', '// mmx only accepts the ABR control WebSocket');
+    assert.match(source, /icePath === 'turn-tls'/);
+    assert.match(source, /icePath === 'tcp'/);
+    assert.match(source, /icePath === 'udp'/);
+    assert.match(source, /icePath === 'auto' \? createEdgeTransportRace/);
 });
 
 test('ICE connection label distinguishes TURN/TLS from UDP', () => {

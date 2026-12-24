@@ -38,7 +38,7 @@
         function record(level, args) {
             try {
                 var text = Array.prototype.map.call(args, formatValue).join(' ');
-                if (text.length > MAX_LINE) text = text.slice(0, MAX_LINE) + '…';
+                if (text.length > MAX_LINE) text = text.slice(0, MAX_LINE) + '??;
                 entries.push(new Date().toISOString() + ' [' + level + '] ' + text);
                 if (entries.length > MAX_ENTRIES) entries.shift();
             } catch (error) { /* never break console */ }
@@ -65,7 +65,7 @@
         };
     })();
     </script>
-    <link rel="stylesheet" href="app.css?v=1.0.87">
+    <link rel="stylesheet" href="app.css?v=1.0.88">
 </head>
 <body>
 
@@ -115,7 +115,7 @@
 </div>
 
 <script src="./sdk/webrtc-presentation.js?v=1.0.3"></script>
-    <script type="module" src="app.js?v=1.0.87"></script>
+    <script type="module" src="app.js?v=1.0.88"></script>
 
 </body>
 </html>
