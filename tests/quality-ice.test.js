@@ -135,6 +135,11 @@ test('startup race immediately chooses UDP when its measured RTT is below 100ms'
     assert.match(source, /chosen = 'udp'/);
 });
 
+test('startup race allows TURN/TLS TCP enough time before UDP fallback', () => {
+    const source = readSection('function createEdgeTransportRace(', 'function observeTelemetryIce(');
+    assert.match(source, /\}, 10000\);/);
+});
+
 test('platform WHEP discovers ICE servers from OPTIONS instead of fixed STUN only', () => {
     const source = readSection('  #requestICEServers() {', '  #setupPeerConnection(iceServers, generation');
     assert.match(source, /method: 'OPTIONS'/);

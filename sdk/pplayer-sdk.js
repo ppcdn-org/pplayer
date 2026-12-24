@@ -3365,7 +3365,7 @@ function createEdgeTransportRace(url, generation) {
             legs.tcp.promote();
         }
         finish(chosen || (legs.udp?.ready ? 'udp' : 'tcp'));
-    }, 2500);
+    }, 10000);
 
     function finish(transport = chosen, cache = true) {
         if (done) return;
