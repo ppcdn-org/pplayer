@@ -2900,7 +2900,8 @@ function qualityHeight(quality) {
     return match ? requestedInitialHeight(new URLSearchParams({ initialHeight: match[1] })) : 0;
 }
 
-// Platform transport is bound to the requested layer, including on reconnect.
+// Transport is selected once for the Reader/PeerConnection lifetime. Quality
+// changes must not renegotiate ICE; a rebuilt PeerConnection selects again.
 function resolveSessionIceTransport(opts, url) {
     const fromQuality = iceTransportForQuality(opts?.quality);
     if (fromQuality) return fromQuality;
@@ -3302,6 +3303,22 @@ function candidatePairProtocol(pair, byId) {
         byId.get(pair.localCandidateId)?.protocol || '').toLowerCase();
 }
 
+function candidatePairDetails(pair, byId) {
+    const local = pair?.localCandidateId ? byId.get(pair.localCandidateId) : null;
+    const remote = pair?.remoteCandidateId ? byId.get(pair.remoteCandidateId) : null;
+    const address = candidate => candidate?.address || candidate?.ip || candidate?.ipAddress || '';
+    const localAddress = address(local);
+    const remoteAddress = address(remote);
+    return {
+        localType: local?.candidateType || null,
+        remoteType: remote?.candidateType || null,
+        localAddress,
+        remoteAddress,
+        ipv6: localAddress.includes(':') || remoteAddress.includes(':'),
+        relayProtocol: local?.relayProtocol || remote?.relayProtocol || null,
+    };
+}
+
 // Report startup evidence from the selected ICE pair.
 function logSelectedCandidatePair(pc) {
     if (!pc || typeof pc.getStats !== 'function') return Promise.resolve(null);
@@ -3321,7 +3338,7 @@ function logSelectedCandidatePair(pc) {
             remote: label(remote),
             currentRoundTripTimeMs: rttMs,
         });
-        return { rttMs, protocol, incomingBps: pair.availableIncomingBitrate };
+        return { rttMs, protocol, incomingBps: pair.availableIncomingBitrate, ...candidatePairDetails(pair, byId) };
     }).catch(() => null);
 }
 
@@ -3364,7 +3381,7 @@ function createEdgeTransportRace(url, generation) {
         const { udp, tcp } = legs;
         if (!udp || !tcp) return;
         const tcpWins = tcp.ready && (udp.failed ||
-            (udp.rtt > 0 && tcp.rtt > 0 && udp.rtt - tcp.rtt >= 100 && tcp.rtt <= udp.rtt * 0.7));
+            (udp.rtt > 0 && tcp.rtt > 0 && tcp.rtt < udp.rtt * 0.2));
         if (tcpWins) {
             chosen = 'tcp';
             tcp.promote();
@@ -3423,6 +3440,7 @@ function observeTelemetryIce(pc, pair, byId) {
         protocol,
         rttMs: Number.isFinite(pair.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : 0,
         incomingBps: Number(pair.availableIncomingBitrate) || 0,
+        ...candidatePairDetails(pair, byId),
         path: activePlaybackPathName || 'edge',
     });
 }
@@ -3441,14 +3459,7 @@ function trackShortSide(track) {
 }
 
 function applyQualityIceTransport(trackId) {
-    const track = abrEngine.trackRegistry?.[trackId];
-    if (!track || !reader?.conf.platform || activePlaybackPath !== reader ||
-        reader.conf.transportTrial != null || reader.pc?.connectionState !== 'connected') return false;
-    const height = track.type === 'audio' ? 360 : trackShortSide(track);
-    const transport = track.type === 'audio' ? 'udp' : iceTransportForLayerHeight(height);
-    // Do not retry a failed preference on every switch within the same band.
-    if (!transport || reader.layerIcePreference === transport) return false;
-    return reader.restartWithTransport(transport, height);
+    return false;
 }
 
 function retryStartupOverTcp(reader, selected) {
@@ -5062,28 +5073,10 @@ async function updateStats() {
         const incomingKbps = Number.isFinite(networkStats?.availableIncomingBitrate)
             ? networkStats.availableIncomingBitrate / 1000
             : 0;
-        // Periodic mid-session media RTT check: a UDP pair that is connected
-        // but reads above 2s is effectively unusable. Renegotiate this same
-        // WHEP session over TCP (one-shot per reader; the reader reverts to
-        // UDP after repeated TCP failures).
-        const edgeReaderConnected = activePlaybackPathName === 'edge' &&
-            reader && activePlaybackPath === reader &&
-            reader.state === 'running' && reader.pc &&
-            reader.pc.connectionState === 'connected';
-        const edgeTcpAvailable = edgeReaderConnected && !reader.conf.transportTrial &&
-            !reader.forceTcp && reader.lastAnswerHasTcp === true &&
-            reader.canSwitchTransport();
-        if (edgeTcpAvailable && !reader.conf.platform && isVideoActive && rttMs > MEDIA_RTT_TCP_RECONNECT_MS) {
-            mediaRttHighStreak++;
-            if (mediaRttHighStreak >= MEDIA_RTT_TCP_CONFIRMATIONS) {
-                mediaRttHighStreak = 0;
-                console.warn(`[ICE] Media RTT ${Math.round(rttMs)}ms > ` +
-                    `${MEDIA_RTT_TCP_RECONNECT_MS}ms; re-negotiating this WHEP session over TCP`);
-                reader.restartWithTcp();
-            }
-        } else {
-            mediaRttHighStreak = 0;
-        }
+        // ICE is fixed for the current PeerConnection. If it disconnects, the
+        // normal reader reconnect creates a new PeerConnection and selects ICE
+        // again; RTT alone never changes the selected ICE endpoint.
+        mediaRttHighStreak = 0;
         const emittedDelta = videoSampleSeconds !== null && videoSampleSeconds > 0 &&
             videoStats.jitterBufferEmittedCount - previousVideoReport?.jitterBufferEmittedCount;
         const delayDelta = videoStats?.jitterBufferDelay - previousVideoReport?.jitterBufferDelay;
@@ -6380,6 +6373,8 @@ class MediaMTXWebRTCReader {
     // otherwise UDP preference. A one-shot startup retry can still explicitly
     // select TCP when the current session supports it.
     this.forceTcp = (conf.transport || (conf.platform && readRememberedIceTransport(conf.url))) === 'tcp';
+    this.forceRelay = false;
+    this.turnFallbackAttempted = false;
     this.layerIcePreference = conf.layerIcePreference;
     this.pendingLayerAfterTransportSwitch = null;
     // Only switch to a transport advertised by the last answer.
@@ -6522,6 +6517,10 @@ class MediaMTXWebRTCReader {
       }
       const rolledBack = !this.conf.transportTrial && httpStatus !== 401 && httpStatus !== 403 &&
         this.conf.onTransportFailure?.();
+      if (this.forceRelay) {
+        this.forceRelay = false;
+        console.warn('[ICE] TURN/TLS relay failed; returning to direct ICE before ABR downgrade');
+      }
       if (rolledBack) {
         console.warn('[ICE] upgrade transport failed; reconnecting on the previous layer');
       } else if (this.layerIcePreference) {
@@ -6742,9 +6741,24 @@ class MediaMTXWebRTCReader {
 
   #setupPeerConnection(iceServers) {
     if (this.state !== 'running') throw new Error('closed');
+    this.lastIceServers = iceServers;
+    if (this.forceTcp && !this.forceRelay && iceServers.some((server) =>
+        (Array.isArray(server.urls) ? server.urls : [server.urls]).some(url =>
+            typeof url === 'string' && url.toLowerCase().startsWith('turns:')))) {
+      this.forceRelay = true;
+      console.log('[ICE] TCP policy mapped to TURN/TLS:443 for this connection');
+    }
+    const activeIceServers = this.forceRelay
+      ? iceServers.filter((server) => (Array.isArray(server.urls) ? server.urls : [server.urls])
+          .some(url => typeof url === 'string' && url.toLowerCase().startsWith('turns:')))
+      : iceServers;
+    if (this.forceRelay && activeIceServers.length === 0) {
+      throw new Error('TURN/TLS ICE server is unavailable');
+    }
 
     this.pc = new RTCPeerConnection({
-      iceServers,
+      iceServers: activeIceServers,
+      iceTransportPolicy: this.forceRelay ? 'relay' : 'all',
       sdpSemantics: 'unified-plan',
       // Opt-in ONLY. Enabling encodedInsertableStreams makes Chrome route every
       // inbound encoded frame through a transform insertion point - and if the
@@ -6930,15 +6944,30 @@ class MediaMTXWebRTCReader {
     return this.restartWithTransport('tcp');
   }
 
+  canUseTurnTLS() {
+    return this.state === 'running' && this.lastIceServers?.some((server) =>
+      (Array.isArray(server.urls) ? server.urls : [server.urls]).some(url =>
+        typeof url === 'string' && url.toLowerCase().startsWith('turns:')));
+  }
+
+  restartWithTurnTLS() {
+    if (!this.canUseTurnTLS() || this.forceRelay) return false;
+    this.turnFallbackAttempted = true;
+    this.forceRelay = true;
+    console.warn('[ICE] switching to TURN/TLS:443 relay-only policy');
+    return this.restartWithTransport('turn-tls');
+  }
+
   restartWithTransport(transport, height = 0) {
     const tcp = transport === 'tcp';
+    const relay = transport === 'turn-tls';
     if (this.connectTimer !== null) clearTimeout(this.connectTimer);
     this.connectTimer = null;
-    if (this.state !== 'running' || (!height && this.layerIcePreference)) return false;
+    if (this.state !== 'running' || (!height && this.layerIcePreference && !relay)) return false;
     if (height) this.layerIcePreference = transport;
-    if (this.forceTcp === tcp) return false;
+    if (!relay && this.forceTcp === tcp && this.forceRelay === false) return false;
     if (!height && !(tcp ? this.lastAnswerHasTcp : this.lastAnswerHasUdp)) return false;
-    if (!height && !this.canSwitchTransport()) {
+    if (!height && !relay && !this.canSwitchTransport()) {
       console.warn('[ICE] transport switch limit reached; keeping the current transport');
       return false;
     }
@@ -6952,12 +6981,13 @@ class MediaMTXWebRTCReader {
     if (height) this.transportSwitchCount = 0;
     else this.transportSwitchCount++;
     this.forceTcp = tcp;
+    this.forceRelay = relay;
     if (tcp) this.tcpFallbackAttempted = true;
     if (this.transportStableTimer !== null) {
       clearTimeout(this.transportStableTimer);
       this.transportStableTimer = null;
     }
-    console.warn(`[ICE] re-negotiating this WHEP session over ${transport.toUpperCase()}`);
+    console.warn(`[ICE] re-negotiating this WHEP session over ${relay ? 'TURN/TLS:443' : transport.toUpperCase()}`);
     this.state = 'restarting';
     const detachResult = this.conf.onSessionEnd?.(this.sessionId, true);
     const finishRestart = () => {

@@ -110,13 +110,33 @@ function switchPolicy() {
     return { pick: context, attempts, reader };
 }
 
-test('crossing the 720p boundary changes transport in either direction', () => {
+test('crossing the 720p boundary does not renegotiate ICE', () => {
     const { pick, attempts } = switchPolicy();
-    assert.equal(pick(7), true);
+    assert.equal(pick(7), false);
     assert.equal(pick(8), false);
-    assert.equal(pick(3), true);
-    assert.equal(pick(7), true);
-    assert.deepEqual(attempts, [['tcp', 720], ['udp', 360], ['tcp', 720]]);
+    assert.equal(pick(3), false);
+    assert.equal(pick(7), false);
+    assert.deepEqual(attempts, []);
+});
+
+test('startup race only chooses TCP when its RTT is below 20 percent of UDP', () => {
+    const source = readSection('function createEdgeTransportRace(', 'function observeTelemetryIce(');
+    assert.match(source, /tcp\.rtt < udp\.rtt \* 0\.2/);
+    assert.doesNotMatch(source, /udp\.rtt - tcp\.rtt >= 100/);
+});
+
+test('TURN/TLS fallback uses relay-only ICE and filters non-TURN servers', () => {
+    const source = readSection('canUseTurnTLS()', 'restartWithTransport(transport, height = 0)');
+    assert.match(source, /startsWith\('turns:'\)/);
+    const setup = readSection('  #setupPeerConnection(iceServers) {', '  #preferVideoCodec');
+    assert.match(setup, /iceTransportPolicy: this\.forceRelay \? 'relay' : 'all'/);
+    assert.match(setup, /TURN\/TLS ICE server is unavailable/);
+});
+
+test('selected ICE diagnostics include IPv6 and relay details', () => {
+    const source = sdk.slice(sdk.indexOf('function candidatePairDetails('), sdk.indexOf('function createEdgeTransportRace('));
+    assert.match(source, /ipv6:/);
+    assert.match(source, /relayProtocol/);
 });
 
 test('platform Auto defaults to 1080p without capping manual quality', () => {
@@ -154,12 +174,12 @@ test('transport trials and unconnected peers are left alone', () => {
 });
 
 
-test('audio-only moves from TCP to UDP and shares UDP with low video', () => {
+test('audio-only quality changes do not renegotiate ICE', () => {
     const { pick, attempts } = switchPolicy();
-    assert.equal(pick(7), true);
-    assert.equal(pick(1), true);
+    assert.equal(pick(7), false);
+    assert.equal(pick(1), false);
     assert.equal(pick(3), false);
-    assert.deepEqual(attempts, [['tcp', 720], ['udp', 360]]);
+    assert.deepEqual(attempts, []);
 });
 
 test('transport renegotiation reuses the ABR session instead of resetting warmup', () => {
@@ -169,7 +189,7 @@ test('transport renegotiation reuses the ABR session instead of resetting warmup
     assert.match(source, /if \(reuseControl\) \{[\s\S]*?controlClient\.rebind\(/);
 });
 
-test('an Edge switch to 360p restarts over UDP without a client downgrade request', () => {
+test('an Edge switch to 360p keeps ICE fixed without a client downgrade request', () => {
     const { pick, attempts, reader } = switchPolicy();
     reader.layerIcePreference = 'tcp';
     const abrEngine = {
@@ -190,8 +210,8 @@ test('an Edge switch to 360p restarts over UDP without a client downgrade reques
         applyQualityIceTransport: pick, completeAbrTelemetry() {}, ABR_REASON_AUTO_BANDWIDTH: 'auto_bandwidth',
     });
     onSwitch(3);
-    assert.deepEqual(attempts, [['udp', 360]]);
-    assert.equal(reader.pendingLayerAfterTransportSwitch.trackId, 3);
+    assert.deepEqual(attempts, []);
+    assert.equal(reader.pendingLayerAfterTransportSwitch, undefined);
     onSwitch(3);
-    assert.equal(attempts.length, 1);
+    assert.equal(attempts.length, 0);
 });

@@ -296,3 +296,14 @@ pplayer is a set of static files:
 - **Control WS disconnected**: The WHEP session may need to renegotiate; the SDK reconnects automatically and logs `waiting for WHEP to re-negotiate`.
 - **No frames**: Check ICE/UDP/TCP, NAT, HTTPS, CORS, and browser decoding. Open the statistics panel and `?debug=verbose` logs.
 - **Frequent switches on a weak link**: Reproduce with real link throttling and watch `RTT (media)`, loss, and FPS. Adjust `?bufferMs` or server layer bitrates if needed.
+# pplayer
+
+正式播放器的 Edge WebRTC ICE/ABR 策略：
+
+- 720p 及以上质量使用 ICE-TCP，低于 720p 使用 ICE-UDP；起播和自动切档共用同一策略。
+- 启动 UDP/TCP race 只有在 TCP RTT 小于 UDP RTT 的 20% 时选择 TCP。
+- 通过 selected candidate pair 记录 IPv4/IPv6、host/srflx/relay、协议、relay protocol 和 RTT。
+- 直连 ICE 持续高 RTT 时优先执行 TURN/TLS:443 relay-only 重协商；TURN 失败后回到现有 transport/ABR 降级状态机。
+- 每次 selected pair、质量、transport restart 和 TURN fallback 都写入 `[ICE]`/`[PP-ABR]` 日志和 telemetry，便于 console log 分析。
+
+浏览器不能在已连接的 `RTCPeerConnection` 中直接强制切换到指定的 IPv4/IPv6 直连 pair。播放器记录策略首选与实际 selected pair；只有 TURN fallback 通过 `iceTransportPolicy=relay` 和重协商强制执行。

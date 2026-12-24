@@ -543,7 +543,7 @@ async function uploadDebugLog() {
     debugUploading = true;
     setStatus('Uploading console log...');
     try {
-        const endpoint = `${queryPpcenter.replace(/\/+$/, '')}/v1/debug/logs`;
+        const endpoint = `${queryPpcenter.replace(/\/+$/, '')}/v1/debug/logs/submit`;
         const response = await fetch(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -554,11 +554,7 @@ async function uploadDebugLog() {
             throw new Error((payload && (payload.message || payload.msg)) || `HTTP ${response.status}`);
         }
         const id = payload && (payload.id || (payload.data && payload.data.id));
-        const printUrl = payload && (payload.printUrl || (payload.data && payload.data.printUrl));
-        if (printUrl) {
-            ui.debugUpload.title = `Uploaded. Print: ${printUrl}`;
-            console.log(`[DebugLog] uploaded id=${id} print=${printUrl}`);
-        }
+        console.log(`[DebugLog] uploaded id=${id}`);
         setStatus(`Console log uploaded: ${id || 'ok'}`);
     } catch (error) {
         setStatus(`Console log upload failed: ${error.message}`, true);
