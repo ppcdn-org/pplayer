@@ -6984,7 +6984,7 @@ class MediaMTXWebRTCReader {
     }
 
     let sdp;
-    if (this.forceTcp) {
+    if (this.forceTcp && !this.forceRelay) {
       sdp = tcpOnlySdp(original, 'ICE');
       if (!sdpHasTcp(sdp)) {
         if (this.conf.transportTrial === 'tcp') throw new Error('Edge did not advertise TCP ICE');

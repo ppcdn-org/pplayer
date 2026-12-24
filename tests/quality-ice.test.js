@@ -140,6 +140,11 @@ test('startup race allows TURN/TLS TCP enough time before UDP fallback', () => {
     assert.match(source, /\}, 10000\);/);
 });
 
+test('TURN relay-only does not force remote candidates to TCP-only', () => {
+    const source = readSection('  #setAnswer(answer) {', '  canSwitchTransport()');
+    assert.match(source, /this\.forceTcp && !this\.forceRelay/);
+});
+
 test('startup race promotes the fallback transport when the timer expires', () => {
     const source = readSection('function createEdgeTransportRace(', 'function observeTelemetryIce(');
     assert.match(source, /legs\[transport\]\.promote\(\)/);
