@@ -6376,6 +6376,15 @@ const STREAM_GONE_MAX_404 = 5;
 const WHEP_CONNECT_TIMEOUT_MS = 8000;
 const ICE_SERVER_CACHE_TTL_MS = 5 * 60 * 1000;
 const iceServerCache = new Map();
+function isReaderTurnTls443Url(value) {
+  try {
+    const parsed = new URL(String(value));
+    return parsed.protocol.toLowerCase() === 'turns:' &&
+      (!parsed.port || parsed.port === '443');
+  } catch {
+    return false;
+  }
+}
 class MediaMTXWebRTCReader {
   constructor(conf) {
     // A dropped peer is a media outage, not a user stop. Reconnect quickly so
@@ -6768,13 +6777,13 @@ class MediaMTXWebRTCReader {
     this.lastIceServers = iceServers;
     if (this.forceTcp && !this.forceRelay && iceServers.some((server) =>
         (Array.isArray(server.urls) ? server.urls : [server.urls]).some(url =>
-        isTurnTls443Url(url)))) {
+        isReaderTurnTls443Url(url)))) {
       this.forceRelay = true;
       console.log('[ICE] TCP policy mapped to TURN/TLS:443 for this connection');
     }
     const activeIceServers = this.forceRelay
       ? iceServers.filter((server) => (Array.isArray(server.urls) ? server.urls : [server.urls])
-          .some(url => isTurnTls443Url(url)))
+          .some(url => isReaderTurnTls443Url(url)))
       : iceServers;
     if (this.forceRelay && activeIceServers.length === 0) {
       throw new Error('TURN/TLS ICE server is unavailable');
@@ -6971,7 +6980,7 @@ class MediaMTXWebRTCReader {
   canUseTurnTLS() {
     return this.state === 'running' && this.lastIceServers?.some((server) =>
       (Array.isArray(server.urls) ? server.urls : [server.urls]).some(url =>
-        isTurnTls443Url(url)));
+        isReaderTurnTls443Url(url)));
   }
 
   restartWithTurnTLS() {
