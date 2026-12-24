@@ -129,6 +129,12 @@ test('TURN/TLS fallback uses relay-only ICE and filters non-TURN servers', () =>
     assert.match(setup, /TURN\/TLS ICE server is unavailable/);
 });
 
+test('startup race immediately chooses UDP when its measured RTT is below 100ms', () => {
+    const source = readSection('function createEdgeTransportRace(', 'function observeTelemetryIce(');
+    assert.match(source, /udp\.rtt < FAST_UDP_RTT_MS/);
+    assert.match(source, /chosen = 'udp'/);
+});
+
 test('platform WHEP discovers ICE servers from OPTIONS instead of fixed STUN only', () => {
     const source = readSection('  #requestICEServers() {', '  #setupPeerConnection(iceServers, generation');
     assert.match(source, /method: 'OPTIONS'/);

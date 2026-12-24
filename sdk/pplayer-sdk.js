@@ -508,6 +508,7 @@ const TCP_FALLBACK_MIN_INCOMING_BPS = 2_500_000;
 // the existing WHEP session over the edge's TCP listener.
 const MEDIA_RTT_TCP_RECONNECT_MS = 2000;
 const MEDIA_RTT_TCP_CONFIRMATIONS = 2;
+const FAST_UDP_RTT_MS = 100;
 const TOKEN_CACHE_MARGIN_MS = 30000;
 const viewerTokenCache = new Map();
 let natProbeGraceMs = DEFAULT_NAT_PROBE_GRACE_MS;
@@ -3390,6 +3391,12 @@ function createEdgeTransportRace(url, generation) {
         if (!pending()) return;
         const { udp, tcp } = legs;
         if (!udp || !tcp) return;
+        if (udp.ready && udp.rtt > 0 && udp.rtt < FAST_UDP_RTT_MS) {
+            chosen = 'udp';
+            udp.promote();
+            finish('udp');
+            return;
+        }
         const tcpWins = tcp.ready && (udp.failed ||
             (udp.rtt > 0 && tcp.rtt > 0 && tcp.rtt < udp.rtt * 0.2));
         if (tcpWins) {
