@@ -153,7 +153,7 @@ function mountPlayer(container, options) {
     }
     icePathSelect.value = 'auto';
     icePathBar = createElement('div', { className: 'pplayer-sdk-ice-path', title: 'ICE path' }, [
-      createElement('span', { textContent: 'ICE' }),
+      createElement('span', { textContent: 'ICE:' }),
       icePathSelect,
     ]);
   }

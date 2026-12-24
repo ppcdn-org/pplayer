@@ -65,7 +65,7 @@
         };
     })();
     </script>
-    <link rel="stylesheet" href="app.css?v=1.0.89">
+    <link rel="stylesheet" href="app.css?v=1.0.90">
 </head>
 <body>
 
@@ -76,6 +76,7 @@
                placeholder="appId/streamName (optionally /h264 or /hevc)"
                title="Type appId/streamName to play your own stream. Append /h264 or /hevc to force the codec."
                autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <label for="appIcePathSelect" id="appIcePathLabel">ICE:</label>
         <select id="appIcePathSelect" aria-label="ICE path" title="ICE path">
             <option value="auto" selected>Auto</option>
             <option value="turn-tls">TURN/TLS:443</option>
@@ -121,7 +122,7 @@
 </div>
 
 <script src="./sdk/webrtc-presentation.js?v=1.0.3"></script>
-    <script type="module" src="app.js?v=1.0.89"></script>
+    <script type="module" src="app.js?v=1.0.90"></script>
 
 </body>
 </html>

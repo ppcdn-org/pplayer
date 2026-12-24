@@ -76,6 +76,7 @@ select {
 }
 select:disabled { opacity: 0.5; cursor: not-allowed; }
 .stream-row > #appStreamInput { flex: 0 1 50%; width: 50%; max-width: 50%; }
+.stream-row > #appIcePathLabel { flex: 0 0 auto; color: #cbd5e1; }
 .stream-row > #appIcePathSelect { flex: 0 0 auto; min-width: 140px; }
 
 button { padding: 8px 14px; min-width: 40px; min-height: 36px; border: none; border-radius: 4px; font-weight: bold; font-size: 16px; line-height: 1; font-family: inherit; cursor: pointer; transition: 0.2s; touch-action: manipulation; -webkit-tap-highlight-color: transparent; user-select: none; }
@@ -186,15 +187,20 @@ button:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; anima
 
     .stream-row {
         display: grid;
-        grid-template-columns: auto minmax(0, 1fr) auto;
+        grid-template-columns: auto minmax(0, 1fr) auto auto;
         grid-template-areas:
-            "label input select"
-            "status status status";
+            "label input iceLabel select"
+            "status status status status";
         align-items: center;
         gap: 4px 8px;
     }
-    .stream-row > label {
+    .stream-row > label[for="appStreamInput"] {
         grid-area: label;
+        color: #cbd5e1;
+        font-size: 13px;
+    }
+    .stream-row > label[for="appIcePathSelect"] {
+        grid-area: iceLabel;
         color: #cbd5e1;
         font-size: 13px;
     }
@@ -326,7 +332,7 @@ button:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; anima
         align-items: center;
         gap: 6px;
     }
-    .stream-row > label {
+    .stream-row > label[for="appStreamInput"] {
         display: none;
     }
     .stream-row > input[type="text"] {
