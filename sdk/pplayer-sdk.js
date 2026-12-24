@@ -3429,8 +3429,9 @@ function createEdgeTransportRace(url, generation) {
         add(name, reader, promote, clearTracks) { legs[name] = { reader, promote, clearTracks }; },
         sample(name, pc) {
             logSelectedCandidatePair(pc).then((sample) => {
+                const hasRelayTransport = sample?.relayProtocol === 'tcp' || sample?.relayProtocol === 'tls';
                 const matchesTransport = sample?.protocol === name ||
-                    (name === 'tcp' && (sample?.localType === 'relay' || sample?.relayProtocol === 'tcp'));
+                    (name === 'tcp' && (sample?.localType === 'relay' || hasRelayTransport));
                 if (!pending() || legs[name]?.reader.pc !== pc || !matchesTransport || !(sample.rttMs > 0)) return;
                 legs[name].rtt = sample.rttMs;
                 evaluate();

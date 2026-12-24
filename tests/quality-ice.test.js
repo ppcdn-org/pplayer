@@ -150,6 +150,7 @@ test('startup race recognizes TURN relay pairs as the TCP leg', () => {
     const source = readSection('function createEdgeTransportRace(', 'function observeTelemetryIce(');
     assert.match(source, /matchesTransport/);
     assert.match(source, /sample\?\.localType === 'relay'/);
+    assert.match(source, /relayProtocol === 'tls'/);
     assert.match(source, /udp\.ready && tcp\.failed/);
 });
 
