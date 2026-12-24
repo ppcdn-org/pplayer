@@ -29,33 +29,37 @@ function transportPolicy(search = '', storage = new Map()) {
 
 test('the requested layer height selects the ICE transport', () => {
     const policy = transportPolicy();
-    for (const quality of ['1440p', '1080p', '1080', '720p', '720', '360p', '480p']) {
-        assert.equal(policy.iceTransportForQuality(quality), null, quality);
-    }
+    assert.equal(policy.iceTransportForQuality('1440p'), 'tcp');
+    assert.equal(policy.iceTransportForQuality('1080p'), 'tcp');
+    assert.equal(policy.iceTransportForQuality('1080'), 'tcp');
+    assert.equal(policy.iceTransportForQuality('720p'), 'tcp');
+    assert.equal(policy.iceTransportForQuality('720'), 'tcp');
+    assert.equal(policy.iceTransportForQuality('360p'), 'udp');
+    assert.equal(policy.iceTransportForQuality('480p'), 'udp');
     for (const unknown of ['auto', 'abr', '-1', 'original', 'high', '7', '']) {
         assert.equal(policy.iceTransportForQuality(unknown), null, unknown);
     }
 });
 
 test('play binds ICE to the pinned layer or initialHeight, ignoring conflicting overrides', () => {
-    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: '720p' }), null);
-    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: '480p' }), null);
-    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'udp', quality: '1080p' }), null);
-    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'tcp', quality: '360p' }), null);
-    assert.equal(transportPolicy().resolveSessionIceTransport({}), null);
-    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: 'auto' }), null);
+    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: '720p' }), 'tcp');
+    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: '480p' }), 'udp');
+    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'udp', quality: '1080p' }), 'tcp');
+    assert.equal(transportPolicy().resolveSessionIceTransport({ iceTransport: 'tcp', quality: '360p' }), 'udp');
+    assert.equal(transportPolicy().resolveSessionIceTransport({}), 'tcp');
+    assert.equal(transportPolicy().resolveSessionIceTransport({ quality: 'auto' }), 'tcp');
 
-    assert.equal(transportPolicy('?initialHeight=1080').resolveSessionIceTransport({}), null);
-    assert.equal(transportPolicy('?initialHeight=720').resolveSessionIceTransport({}), null);
-    assert.equal(transportPolicy('?initialHeight=360').resolveSessionIceTransport({}), null);
+    assert.equal(transportPolicy('?initialHeight=1080').resolveSessionIceTransport({}), 'tcp');
+    assert.equal(transportPolicy('?initialHeight=720').resolveSessionIceTransport({}), 'tcp');
+    assert.equal(transportPolicy('?initialHeight=360').resolveSessionIceTransport({}), 'udp');
 
     // A WHEP URL's own initialHeight is honoured before the page query.
     const whep = 'https://edge.example/app/main/whep?initialHeight=1080';
-    assert.equal(transportPolicy().resolveSessionIceTransport({}, whep), null);
+    assert.equal(transportPolicy().resolveSessionIceTransport({}, whep), 'tcp');
     const policy = transportPolicy();
     const lower = policy.withInitialHeight(whep, policy.qualityHeight('360p'));
     assert.equal(new URL(lower).searchParams.get('initialHeight'), '360');
-    assert.equal(policy.resolveSessionIceTransport({ quality: '360p' }, lower), null);
+    assert.equal(policy.resolveSessionIceTransport({ quality: '360p' }, lower), 'udp');
 });
 
 test('a requested transport skips the startup UDP/TCP race', () => {

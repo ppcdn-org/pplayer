@@ -2891,9 +2891,7 @@ function iceTransportForLayerHeight(height) {
 }
 
 function iceTransportForQuality(quality) {
-    // ICE is selected from candidate availability and measured RTT, never
-    // from the requested video quality.
-    return null;
+    return iceTransportForLayerHeight(qualityHeight(quality));
 }
 
 function qualityHeight(quality) {
@@ -2905,9 +2903,15 @@ function qualityHeight(quality) {
 // Transport is selected once for the Reader/PeerConnection lifetime. Quality
 // changes must not renegotiate ICE; a rebuilt PeerConnection selects again.
 function resolveSessionIceTransport(opts, url) {
-    // Let the startup race compare IPv4/IPv6 UDP and TCP candidates. A new
-    // PeerConnection after a disconnect makes a fresh decision as well.
-    return null;
+    const fromQuality = iceTransportForQuality(opts?.quality);
+    if (fromQuality) return fromQuality;
+    let height = 0;
+    if (url) {
+        try { height = requestedInitialHeight(new URL(url, window.location.href).searchParams); } catch {}
+    }
+    if (!height) height = requestedInitialHeight(new URLSearchParams(window.location.search));
+    if (!height) height = 1080;
+    return iceTransportForLayerHeight(height);
 }
 
 // An explicit playback setting may select a starting layer before ICE
