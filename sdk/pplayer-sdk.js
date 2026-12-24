@@ -139,20 +139,24 @@ function mountPlayer(container, options) {
   const streamInput = createElement('input', { id: 'streamInput', type: 'text' });
   const p2pCheckbox = createElement('input', { id: 'p2pCheckbox', type: 'checkbox', checked: true });
   const layerSelect = createElement('select', { id: 'layerSelect' });
-  const icePathSelect = createElement('select', { id: 'icePathSelect', title: 'ICE path' });
-  for (const [value, text] of [
-    ['auto', 'Auto'],
-    ['turn-tls', 'TURN/TLS:443'],
-    ['tcp', 'TCP:8189'],
-    ['udp', 'UDP:8890'],
-  ]) {
-    icePathSelect.appendChild(createElement('option', { value, textContent: text }));
+  let icePathSelect = document.getElementById('appIcePathSelect');
+  let icePathBar = null;
+  if (!icePathSelect) {
+    icePathSelect = createElement('select', { id: 'icePathSelect', title: 'ICE path' });
+    for (const [value, text] of [
+      ['auto', 'Auto'],
+      ['turn-tls', 'TURN/TLS:443'],
+      ['tcp', 'TCP:8189'],
+      ['udp', 'UDP:8890'],
+    ]) {
+      icePathSelect.appendChild(createElement('option', { value, textContent: text }));
+    }
+    icePathSelect.value = 'auto';
+    icePathBar = createElement('div', { className: 'pplayer-sdk-ice-path', title: 'ICE path' }, [
+      createElement('span', { textContent: 'ICE' }),
+      icePathSelect,
+    ]);
   }
-  icePathSelect.value = 'auto';
-  const icePathBar = createElement('div', { className: 'pplayer-sdk-ice-path', title: 'ICE path' }, [
-    createElement('span', { textContent: 'ICE' }),
-    icePathSelect,
-  ]);
   const wsStatus = createElement('span', { id: 'wsStatus', className: 'pplayer-sdk-ws-status' });
   const buttonIds = [
     'startPlay', 'stopPlay', 'videoPauseBtn', 'audioPauseBtn',
@@ -168,7 +172,7 @@ function mountPlayer(container, options) {
 
   root.appendChild(video);
   root.appendChild(stats);
-  root.appendChild(icePathBar);
+  if (icePathBar) root.appendChild(icePathBar);
   root.appendChild(controls);
   container.appendChild(root);
 
@@ -451,7 +455,7 @@ const P2P_MAX_BITRATE_KBPS = 3000;
 const video = document.getElementById('player-container-id') || document.getElementById('video');
 const statsContainer = document.querySelector('#local-video .stat ul') || document.getElementById('stats');
 const layerSelect = document.getElementById('quality-select') || document.getElementById('layerSelect');
-const icePathSelect = document.getElementById('icePathSelect');
+const icePathSelect = document.getElementById('icePathSelect') || document.getElementById('appIcePathSelect');
 const wsStatusDot = document.getElementById('wsStatus');
 const streamInputEl = document.getElementById('streamInput');
 (() => {
