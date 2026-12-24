@@ -3312,6 +3312,16 @@ function candidatePairDetails(pair, byId) {
     };
 }
 
+function isTurnTls443Url(value) {
+    try {
+        const parsed = new URL(String(value));
+        return parsed.protocol.toLowerCase() === 'turns:' &&
+            (!parsed.port || parsed.port === '443');
+    } catch {
+        return false;
+    }
+}
+
 // Report startup evidence from the selected ICE pair.
 function logSelectedCandidatePair(pc) {
     if (!pc || typeof pc.getStats !== 'function') return Promise.resolve(null);
@@ -6758,13 +6768,13 @@ class MediaMTXWebRTCReader {
     this.lastIceServers = iceServers;
     if (this.forceTcp && !this.forceRelay && iceServers.some((server) =>
         (Array.isArray(server.urls) ? server.urls : [server.urls]).some(url =>
-            typeof url === 'string' && url.toLowerCase().startsWith('turns:')))) {
+        isTurnTls443Url(url)))) {
       this.forceRelay = true;
       console.log('[ICE] TCP policy mapped to TURN/TLS:443 for this connection');
     }
     const activeIceServers = this.forceRelay
       ? iceServers.filter((server) => (Array.isArray(server.urls) ? server.urls : [server.urls])
-          .some(url => typeof url === 'string' && url.toLowerCase().startsWith('turns:')))
+          .some(url => isTurnTls443Url(url)))
       : iceServers;
     if (this.forceRelay && activeIceServers.length === 0) {
       throw new Error('TURN/TLS ICE server is unavailable');
@@ -6961,7 +6971,7 @@ class MediaMTXWebRTCReader {
   canUseTurnTLS() {
     return this.state === 'running' && this.lastIceServers?.some((server) =>
       (Array.isArray(server.urls) ? server.urls : [server.urls]).some(url =>
-        typeof url === 'string' && url.toLowerCase().startsWith('turns:')));
+        isTurnTls443Url(url)));
   }
 
   restartWithTurnTLS() {
