@@ -140,6 +140,11 @@ test('startup race allows TURN/TLS TCP enough time before UDP fallback', () => {
     assert.match(source, /\}, 10000\);/);
 });
 
+test('startup race promotes the fallback transport when the timer expires', () => {
+    const source = readSection('function createEdgeTransportRace(', 'function observeTelemetryIce(');
+    assert.match(source, /legs\[transport\]\.promote\(\)/);
+});
+
 test('platform WHEP discovers ICE servers from OPTIONS instead of fixed STUN only', () => {
     const source = readSection('  #requestICEServers() {', '  #setupPeerConnection(iceServers, generation');
     assert.match(source, /method: 'OPTIONS'/);

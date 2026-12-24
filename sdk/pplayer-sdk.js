@@ -3371,6 +3371,10 @@ function createEdgeTransportRace(url, generation) {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        if (transport && legs[transport]?.ready) {
+            if (chosen !== transport) chosen = transport;
+            legs[transport].promote();
+        }
         if (edgeTransportRace === race) edgeTransportRace = null;
         for (const [name, leg] of Object.entries(legs)) {
             if (name === transport) {
